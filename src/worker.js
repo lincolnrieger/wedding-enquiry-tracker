@@ -29,6 +29,7 @@ export default {
     }
     try {
       await ensureSchema(env.DB);
+      await restorePlaintext(env);
       return await route(request, env, url);
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message }, err.status);
@@ -77,6 +78,80 @@ function ensureSchema(db) {
     throw err;
   });
   return schemaReady;
+}
+
+// ---------------------------------------------------------------------------
+// Undo encryption at rest. A previous version stored enquiry details and notes encrypted
+// ("v1.<key id>:<iv>:<ciphertext>", AES-256-GCM with the DATA_ENCRYPTION_KEY secret). This version
+// reads plain JSON, so before anything else runs, every encrypted value is decrypted and saved back
+// as plain text. Until that has finished, the API refuses requests, so nobody can save a card whose
+// details haven't been unlocked yet (which would overwrite them with blanks).
+
+let plaintextRestored = false;
+
+async function importLegacyKey(text) {
+  const raw = unb64(String(text).trim());
+  if (raw.length !== 32) throw new Error('not 32 bytes');
+  const id = b64(new Uint8Array(await crypto.subtle.digest('SHA-256', raw))).slice(0, 8).replace(/[+/=]/g, 'x');
+  return [id, await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt'])];
+}
+
+async function restorePlaintext(env) {
+  if (plaintextRestored) return;
+  const db = env.DB;
+  const jobs = [
+    { table: 'enquiries', column: 'data', purpose: 'enquiries.data' },
+    { table: 'activity', column: 'message', purpose: 'activity.message' },
+  ];
+  let keys = null;
+  for (let round = 0; round < 50; round++) {
+    let left = false;
+    for (const job of jobs) {
+      const { results } = await db
+        .prepare(`SELECT id, ${job.column} AS v FROM ${job.table} WHERE ${job.column} LIKE 'v1.%' LIMIT 100`)
+        .all();
+      if (!results.length) continue;
+      left = true;
+      if (!keys) {
+        keys = new Map();
+        for (const name of ['DATA_ENCRYPTION_KEY', 'DATA_ENCRYPTION_KEY_OLD']) {
+          if (!env[name]) continue;
+          try {
+            const [id, key] = await importLegacyKey(env[name]);
+            keys.set(id, key);
+          } catch {
+            // ignore a malformed key; a missing key is reported below
+          }
+        }
+      }
+      const statements = [];
+      for (const row of results) {
+        const [head, iv, ct] = row.v.split(':');
+        const key = keys.get(head.slice(3));
+        if (!key) {
+          throw new HttpError(503, 'Some enquiry details are still locked with the old encryption key. ' +
+            'Make sure the DATA_ENCRYPTION_KEY secret is still set in Cloudflare (Workers & Pages → this app → ' +
+            'Settings → Variables and secrets), then refresh.');
+        }
+        let plain;
+        try {
+          const pt = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: unb64(iv), additionalData: enc.encode(job.purpose) }, key, unb64(ct));
+          plain = new TextDecoder().decode(pt);
+        } catch {
+          throw new HttpError(503, `Couldn't unlock ${job.table} row ${row.id}. Nothing has been changed; please get in touch with whoever maintains the app.`);
+        }
+        statements.push(db.prepare(`UPDATE ${job.table} SET ${job.column} = ? WHERE id = ? AND ${job.column} = ?`)
+          .bind(plain, row.id, row.v));
+      }
+      await db.batch(statements);
+    }
+    if (!left) {
+      plaintextRestored = true;
+      return;
+    }
+  }
+  throw new HttpError(503, 'Still unlocking enquiry details. Please refresh in a moment.');
 }
 
 // ---------------------------------------------------------------------------
