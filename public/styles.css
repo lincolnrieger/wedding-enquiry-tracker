@@ -305,3 +305,35 @@ button.big { padding: 12px 22px; font-size: 16px; }
   .modal-head > .icon { order: -1; margin-left: auto; position: absolute; right: 12px; top: 14px; }
   .modal-head { position: relative; padding-right: 64px; }
 }
+
+/* Forms */
+.stack { display: flex; flex-direction: column; gap: 14px; }
+.center { text-align: center; }
+.small.center, p.center { margin: 0; }
+.hint { font-weight: 400; font-size: 13px; color: var(--muted); }
+button.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 500; }
+button.danger-solid:hover { filter: brightness(0.92); }
+.danger-text { color: var(--danger) !important; }
+
+/* Account menu: who is signed in is always visible (staff share venue computers) */
+.account-btn { display: flex; align-items: center; gap: 10px; padding: 6px 12px 6px 6px; border-radius: 99px; text-align: left; }
+.avatar { width: 34px; height: 34px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-weight: 600; font-size: 14px; flex: 0 0 auto; }
+.who { display: flex; flex-direction: column; line-height: 1.2; }
+.menu-overlay { position: fixed; inset: 0; z-index: 70; }
+.menu { position: fixed; min-width: 260px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 40px rgba(0,0,0,0.18); padding: 6px; display: flex; flex-direction: column; }
+.menu-head { padding: 10px 12px 12px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.menu [role=menuitem] { text-align: left; border: none; background: transparent; padding: 12px; min-height: 44px; border-radius: 8px; }
+.menu [role=menuitem]:hover, .menu [role=menuitem]:focus-visible { background: var(--surface-2); }
+
+/* Two-step sign-in */
+.modal-foot-inner { display: contents; }
+.qr-wrap { display: grid; place-items: center; }
+.qr { width: 220px; height: 220px; border-radius: 8px; }
+.secret { display: block; margin-top: 8px; padding: 10px; background: var(--surface-2); border-radius: 8px; font-size: 15px; letter-spacing: 0.05em; word-break: break-all; }
+.codes { columns: 2; font-family: ui-monospace, Menlo, monospace; font-size: 16px; padding-left: 20px; }
+.codes li { margin: 4px 0; }
+
+/* Admin */
+.retention { flex-wrap: wrap; font-weight: 400; }
+.retention .months { width: 80px; }
+.audit-row .right { text-align: right; }

@@ -18,8 +18,17 @@
       "migrations_dir": "migrations"
     }
   ],
-  // The .sql schema is bundled so the Worker can create its tables on first use.
-  "rules": [{ "type": "Text", "globs": ["**/*.sql"], "fallthrough": true }],
+  // The .sql schema is bundled so the Worker can create its tables on first use, and the
+  // common-passwords list so weak passwords can be refused.
+  "rules": [{ "type": "Text", "globs": ["**/*.sql", "**/*.txt"], "fallthrough": true }],
+  // Stops bursts of sign-in attempts from one network address (10 a minute). Free on all plans.
+  "ratelimits": [
+    { "name": "LOGIN_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } }
+  ],
+  // Daily upkeep: purge enquiries deleted over 30 days ago and apply the data-retention setting.
+  "triggers": { "crons": ["17 16 * * *"] },
+  // DATA_ENCRYPTION_KEY is a secret: set it with `npx wrangler secret put DATA_ENCRYPTION_KEY`
+  // (or in the dashboard). Never put it in this file. See "Encryption key" in the README.
   // Run the Worker close to the database, since each request makes a few D1 calls.
   "placement": { "mode": "smart" },
   "observability": { "enabled": true }

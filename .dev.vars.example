@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars for local development (`npm run dev`). .dev.vars is never committed.
+# Make your own key with:  openssl rand -base64 32
+# Never use a development key in production: set the real one with `npx wrangler secret put DATA_ENCRYPTION_KEY`.
+DATA_ENCRYPTION_KEY=

@@ -47,7 +47,11 @@ async function api(path, { method = 'GET', body } = {}) {
     keepalive: method !== 'GET' && small && !path.startsWith('admin/import'),
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== 'login') {
+  if (data.code === 'config') {
+    renderConfigError(data.error);
+    throw new Error(data.error);
+  }
+  if (res.status === 401 && !path.startsWith('login')) {
     state.config = null;
     renderAuth();
     throw new Error(data.error || 'Please sign in.');
@@ -146,6 +150,7 @@ async function boot() {
   try {
     const setup = await fetch('/api/setup').then((r) => r.json());
     document.title = setup.appName;
+    if (setup.configError) return renderConfigError(setup.configError);
     if (setup.needsSetup) return renderSetup(setup.appName);
     await loadAll();
     renderApp();
@@ -174,18 +179,19 @@ function authShell(title, subtitle, form) {
 }
 
 function renderAuth() {
-  const err = h('div', { class: 'error hidden' });
-  const form = h('form', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
+  const err = h('div', { class: 'error hidden', role: 'alert' });
+  const form = h('form', { class: 'stack' },
     h('label', { class: 'field' }, 'Email', h('input', { name: 'email', type: 'email', required: true, autocomplete: 'username' })),
     h('label', { class: 'field' }, 'Password', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'current-password' })),
     err,
-    h('button', { class: 'primary', type: 'submit' }, 'Sign in'),
-    h('p', { class: 'muted small', style: { textAlign: 'center', margin: 0 } }, 'Forgotten your password? Ask an admin to send you a reset link.'));
+    h('button', { class: 'primary big', type: 'submit' }, 'Sign in'),
+    h('p', { class: 'muted small center' }, 'Forgotten your password? Ask an admin to send you a reset link.'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     err.classList.add('hidden');
     try {
-      await api('login', { method: 'POST', body: { email: form.email.value, password: form.password.value } });
+      const r = await api('login', { method: 'POST', body: { email: form.email.value, password: form.password.value } });
+      if (r.needsCode) return renderCodeStep(r.challenge);
       await loadAll();
       renderApp();
     } catch (ex) {
@@ -195,6 +201,44 @@ function renderAuth() {
   });
   authShell(document.title || 'Wedding Enquiries', 'Sign in to manage enquiries', form);
 }
+
+// Second step for people who have turned on two-step sign-in.
+function renderCodeStep(challenge) {
+  const err = h('div', { class: 'error hidden', role: 'alert' });
+  const form = h('form', { class: 'stack' },
+    h('label', { class: 'field' }, 'Code from your authenticator app',
+      h('input', { name: 'code', inputmode: 'numeric', autocomplete: 'one-time-code', required: true, placeholder: '6 numbers', maxlength: '11' })),
+    h('p', { class: 'muted small' }, 'Lost your phone? Type one of your recovery codes instead.'),
+    err,
+    h('button', { class: 'primary big', type: 'submit' }, 'Continue'),
+    h('button', { type: 'button', class: 'ghost', onclick: renderAuth }, 'Back to sign in'));
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    err.classList.add('hidden');
+    try {
+      await api('login/verify', { method: 'POST', body: { challenge, code: form.code.value } });
+      await loadAll();
+      renderApp();
+    } catch (ex) {
+      err.textContent = ex.message;
+      err.classList.remove('hidden');
+      if (/sign in again/i.test(ex.message)) setTimeout(renderAuth, 2500);
+    }
+  });
+  authShell('Two-step sign-in', 'Open your authenticator app and type the code it shows.', form);
+}
+
+// The server refuses to run without its encryption key. Say what the admin needs to do.
+function renderConfigError(message) {
+  state.config = null;
+  $app.replaceChildren(h('div', { class: 'auth' }, h('div', { class: 'auth-card' },
+    h('h1', {}, document.title || 'Wedding Enquiries'),
+    h('div', { class: 'error', role: 'alert' }, message),
+    h('p', { class: 'muted small' }, 'Your enquiries are safe. Nothing can be saved or shown until this is fixed.'),
+    h('button', { class: 'primary', onclick: () => location.reload() }, 'Try again'))));
+}
+
+const PASSWORD_HINT = 'Try three random words, like teapot-river-garden.';
 
 async function renderInvite(token) {
   const goToSignIn = () => {
@@ -214,7 +258,8 @@ async function renderInvite(token) {
   const form = h('form', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
     h('label', { class: 'field' }, 'Email', h('input', { type: 'email', value: info.email, disabled: true, autocomplete: 'username' })),
     h('label', { class: 'field' }, info.isNew ? 'Choose a password' : 'New password',
-      h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password' })),
+      h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password' }),
+      h('span', { class: 'hint' }, info.role === 'admin' ? `At least 8 characters. ${PASSWORD_HINT}` : PASSWORD_HINT)),
     h('label', { class: 'field' }, 'Type it again', h('input', { name: 'confirm', type: 'password', required: true, autocomplete: 'new-password' })),
     err,
     h('button', { class: 'primary', type: 'submit' }, info.isNew ? 'Create my account' : 'Save new password'));
@@ -245,9 +290,10 @@ function renderSetup(appName) {
   const form = h('form', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
     h('label', { class: 'field' }, 'Your name', h('input', { name: 'name', required: true })),
     h('label', { class: 'field' }, 'Email', h('input', { name: 'email', type: 'email', required: true, autocomplete: 'username' })),
-    h('label', { class: 'field' }, 'Password', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password' })),
+    h('label', { class: 'field' }, 'Password', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password', minlength: '8' }),
+      h('span', { class: 'hint' }, `At least 8 characters. ${PASSWORD_HINT}`)),
     err,
-    h('button', { class: 'primary', type: 'submit' }, 'Create admin account'));
+    h('button', { class: 'primary big', type: 'submit' }, 'Create admin account'));
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -315,10 +361,50 @@ function buildHeader() {
       h('button', { class: state.view === key ? 'active' : '', onclick: () => setView(key) }, label))),
     h('div', { class: 'user-menu' },
       h('button', { id: 'sync-status', class: 'ghost sync-status', title: 'Check for changes now', onclick: () => syncFromServer({ explicit: true }) }),
-      h('span', {}, me.name),
-      h('span', { class: 'role-badge' }, me.role),
-      h('button', { class: 'ghost', onclick: openPasswordModal }, 'Password'),
-      h('button', { class: 'ghost', onclick: signOut }, 'Sign out')));
+      // Staff share venue computers, so whoever is signed in is always shown.
+      h('button', { class: 'account-btn', 'aria-haspopup': 'menu', 'aria-label': `Signed in as ${me.name}. Account menu`, onclick: openAccountMenu },
+        h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(me.name)),
+        h('span', { class: 'who' }, h('strong', {}, me.name), h('span', { class: 'muted small' }, me.role === 'admin' ? 'Admin' : 'Wedding staff')),
+        h('span', { 'aria-hidden': 'true' }, '▾'))));
+}
+
+const initials = (name) => String(name).split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
+
+function openAccountMenu(ev) {
+  const btn = ev.currentTarget;
+  document.querySelector('.menu-overlay')?.remove();
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey, true); btn.focus(); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  const item = (label, fn, cls = '') => h('button', { role: 'menuitem', class: cls, onclick: () => { close(); fn(); } }, label);
+  const me = state.config.me;
+  const rect = btn.getBoundingClientRect();
+  const menu = h('div', { class: 'menu', role: 'menu', style: { top: `${rect.bottom + 6}px`, right: `${Math.max(8, innerWidth - rect.right)}px` } },
+    h('div', { class: 'menu-head' }, h('strong', {}, me.name), h('div', { class: 'muted small' }, me.email)),
+    item('Change my password', openPasswordModal),
+    me.role === 'admin' ? item(me.twoStep ? 'Two-step sign-in: on' : 'Turn on two-step sign-in', openTwoStep) : null,
+    item('Sign out', signOut),
+    item('Sign out on every device', signOutEverywhere, 'danger-text'));
+  const overlay = h('div', { class: 'menu-overlay', onmousedown: (e) => { if (e.target === overlay) close(); } }, menu);
+  document.body.append(overlay);
+  document.addEventListener('keydown', onKey, true);
+  menu.querySelector('[role=menuitem]').focus();
+}
+
+// The app's own "are you sure?" box (instead of the browser's). Resolves true or false.
+async function confirmDialog(title, text, yesLabel, { danger = false, noLabel = 'Cancel' } = {}) {
+  const choice = await choiceDialog(title, text, [[noLabel, null, 'left'], [yesLabel, true, danger ? 'danger-solid' : 'primary']]);
+  return choice === true;
+}
+
+async function signOutEverywhere() {
+  const ok = await confirmDialog('Sign out on every device?',
+    'This signs you out here and on every other computer, tablet or phone where you’re signed in. Use it if you forgot to sign out somewhere.',
+    'Sign out everywhere', { danger: true });
+  if (!ok) return;
+  await api('me/logout-everywhere', { method: 'POST', body: {} }).catch(() => {});
+  state.config = null;
+  renderAuth();
+  toast('Signed out on every device');
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +546,8 @@ function applyLocal(enquiry, body) {
 }
 
 async function signOut() {
+  flushOpenForm?.();
+  closeModal(true);
   await api('logout', { method: 'POST', body: {} }).catch(() => {});
   state.config = null;
   renderAuth();
@@ -1280,14 +1368,19 @@ function activityPanel(enquiry) {
     list);
 }
 
-function deleteEnquiry(enquiry) {
-  if (!confirm(`Delete "${titleOf(enquiry)}"? This can't be undone.`)) return;
+async function deleteEnquiry(enquiry) {
+  const ok = await confirmDialog(`Delete “${titleOf(enquiry)}”?`,
+    `It moves to Admin settings → Recently deleted, where an admin can bring it back for ${RESTORE_DAYS} days.`,
+    'Delete', { danger: true, noLabel: 'Keep it' });
+  if (!ok) return;
   state.enquiries = state.enquiries.filter((e) => e !== enquiry);
   closeModal(true);
   refresh();
   toast('Enquiry deleted');
   queueSave(enquiry, () => api(`enquiries/${enquiry.id}`, { method: 'DELETE', body: {} }));
 }
+
+const RESTORE_DAYS = 30;
 
 // ---------------------------------------------------------------------------
 // CSV export
@@ -1319,6 +1412,7 @@ function exportCsv() {
       e.created_at,
     ].map(safeCell).map(esc).join(','));
   }
+  api('enquiries/exported', { method: 'POST', body: { count: lines.length - 1 } }).catch(() => {}); // for the activity log
   const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv' });
   const a = h('a', { href: URL.createObjectURL(blob), download: `wedding-enquiries-${new Date().toLocaleDateString('en-CA')}.csv` });
   a.click();
@@ -1332,7 +1426,8 @@ function openPasswordModal() {
   const err = h('div', { class: 'error hidden' });
   const form = h('form', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
     h('label', { class: 'field' }, 'Current password', h('input', { name: 'current', type: 'password', required: true, autocomplete: 'current-password' })),
-    h('label', { class: 'field' }, 'New password', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password' })),
+    h('label', { class: 'field' }, 'New password', h('input', { name: 'password', type: 'password', required: true, autocomplete: 'new-password' }),
+      h('span', { class: 'hint' }, isAdmin() ? `At least 8 characters. ${PASSWORD_HINT}` : PASSWORD_HINT)),
     err);
   const save = async () => {
     try {
@@ -1346,11 +1441,103 @@ function openPasswordModal() {
 }
 
 // ---------------------------------------------------------------------------
+// Two-step sign-in (optional, admins): a code from an authenticator app as well as the password.
+
+// Draws a QR code as SVG elements (no HTML strings), using the bundled qrcode-generator library.
+async function qrSvg(text) {
+  const { default: qrcode } = await import('/vendor/qrcode.mjs');
+  const qr = qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  const n = qr.getModuleCount(), q = 4;
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${n + q * 2} ${n + q * 2}`);
+  svg.setAttribute('class', 'qr');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'QR code to scan with your authenticator app');
+  const bg = document.createElementNS(ns, 'rect');
+  bg.setAttribute('width', '100%'); bg.setAttribute('height', '100%'); bg.setAttribute('fill', '#fff');
+  svg.append(bg);
+  let d = '';
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (qr.isDark(r, c)) d += `M${c + q} ${r + q}h1v1h-1z`;
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d); path.setAttribute('fill', '#000');
+  svg.append(path);
+  return svg;
+}
+
+async function openTwoStep() {
+  const me = state.config.me;
+  if (me.twoStep) {
+    const err = h('div', { class: 'error hidden', role: 'alert' });
+    const pw = h('input', { type: 'password', autocomplete: 'current-password' });
+    const off = async () => {
+      try {
+        await api('me/totp/disable', { method: 'POST', body: { password: pw.value } });
+        await refreshConfig();
+        closeModal(true);
+        refresh();
+        toast('Two-step sign-in is off');
+      } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+    };
+    return modal('Two-step sign-in is on', [
+      h('p', {}, 'When you sign in, you type your password and then a code from your authenticator app.'),
+      h('label', { class: 'field' }, 'To turn it off, type your password', pw), err,
+    ], [h('button', { onclick: () => closeModal() }, 'Keep it on'), h('button', { class: 'danger', onclick: off }, 'Turn it off')], { narrow: true });
+  }
+
+  // Step 1: explain. Step 2: scan + type a code. Step 3: recovery codes.
+  const body = h('div', { class: 'stack' });
+  const foot = h('div', { class: 'modal-foot-inner' });
+  modal('Turn on two-step sign-in', body, foot, { narrow: true });
+  body.replaceChildren(
+    h('p', {}, 'Two-step sign-in means that a stolen password isn’t enough to get in. After your password, you also type a 6-number code from an app on your phone.'),
+    h('p', {}, 'You need an authenticator app, such as Google Authenticator, Microsoft Authenticator or 1Password. They’re free.'));
+  foot.replaceChildren(h('button', { onclick: () => closeModal() }, 'Not now'), h('button', { class: 'primary', onclick: scanStep }, 'Next'));
+
+  async function scanStep() {
+    let setup;
+    try { setup = await api('me/totp/start', { method: 'POST', body: {} }); }
+    catch (ex) { return toast(ex.message, true); }
+    const err = h('div', { class: 'error hidden', role: 'alert' });
+    const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '6 numbers', maxlength: '7' });
+    const confirmCode = async () => {
+      try {
+        const r = await api('me/totp/confirm', { method: 'POST', body: { code: code.value } });
+        await refreshConfig();
+        codesStep(r.recoveryCodes);
+      } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+    };
+    code.addEventListener('keydown', (e) => { if (e.key === 'Enter') confirmCode(); });
+    body.replaceChildren(
+      h('p', {}, '1. Open your authenticator app and add an account. Point your phone’s camera at this code:'),
+      h('div', { class: 'qr-wrap' }, await qrSvg(setup.uri)),
+      h('details', {}, h('summary', {}, 'Can’t scan it? Type this key instead'), h('code', { class: 'secret' }, setup.secret.replace(/(.{4})/g, '$1 ').trim())),
+      h('label', { class: 'field' }, '2. Type the 6 numbers the app shows', code), err);
+    foot.replaceChildren(h('button', { onclick: () => closeModal() }, 'Cancel'), h('button', { class: 'primary', onclick: confirmCode }, 'Turn it on'));
+    code.focus();
+  }
+
+  function codesStep(codes) {
+    const text = `Recovery codes for ${state.config.appName} (${state.config.me.email})\nEach code works once.\n\n${codes.join('\n')}`;
+    body.replaceChildren(
+      h('p', {}, h('strong', {}, 'Two-step sign-in is on.'), ' Keep these recovery codes somewhere safe, such as printed in the office. If you lose your phone, each code lets you in once.'),
+      h('ul', { class: 'codes' }, codes.map((c) => h('li', {}, c))));
+    foot.replaceChildren(
+      h('button', { onclick: async () => { try { await navigator.clipboard.writeText(text); toast('Codes copied'); } catch { toast('Couldn’t copy. Please write them down.', true); } } }, 'Copy codes'),
+      h('button', { onclick: () => print() }, 'Print'),
+      h('button', { class: 'primary', onclick: () => { closeModal(true); refresh(); } }, 'I’ve saved them'));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Admin settings
 
 function renderAdmin() {
-  const tabs = [['fields', 'Form fields'], ['stages', 'Workflow stages'], ['users', 'Staff accounts'], ['import', 'Import'], ['general', 'General']];
-  const panels = { fields: adminFields, stages: adminStages, users: adminUsers, import: adminImport, general: adminGeneral };
+  const tabs = [['fields', 'Form fields'], ['stages', 'Workflow stages'], ['users', 'Staff accounts'], ['import', 'Import'],
+    ['deleted', 'Recently deleted'], ['audit', 'Activity log'], ['general', 'General & privacy']];
+  const panels = { fields: adminFields, stages: adminStages, users: adminUsers, import: adminImport, deleted: adminDeleted, audit: adminAudit, general: adminGeneral };
   const panel = h('div', { class: 'card admin-panel' }, h('span', { class: 'muted' }, 'Loading…'));
   Promise.resolve(panels[state.adminTab]()).then((content) => panel.replaceChildren(...[content].flat(Infinity).filter(Boolean)));
   return h('div', { class: 'admin-layout' },
@@ -1402,8 +1589,8 @@ function adminFields() {
       f.required ? h('span', { class: 'tag' }, 'Required') : null,
       f.show_in_list ? h('span', { class: 'tag' }, 'Shown in list') : null,
       h('button', { onclick: () => openFieldModal(f) }, 'Edit'),
-      h('button', { class: 'danger', onclick: () => {
-        if (confirm(`Remove "${f.label}" from the form? Saved answers are kept and you can restore it later.`)) {
+      h('button', { class: 'danger', onclick: async () => {
+        if (await confirmDialog(`Remove “${f.label}” from the form?`, 'Answers already saved are kept, and you can put the field back later.', 'Remove field', { danger: true })) {
           adminAction(() => api(`admin/fields/${f.id}`, { method: 'DELETE', body: {} }), 'Field removed');
         }
       } }, 'Remove'))),
@@ -1533,7 +1720,7 @@ function deleteStage(stage) {
   }, 'Stage deleted');
 
   if (!count) {
-    if (confirm(`Delete the "${stage.name}" stage?`)) run(null);
+    confirmDialog(`Delete the “${stage.name}” stage?`, 'No enquiries are in this stage.', 'Delete stage', { danger: true }).then((ok) => ok && run(null));
     return;
   }
   const sel = h('select', {}, others.map((s) => h('option', { value: s.id }, s.name)));
@@ -1553,6 +1740,7 @@ async function adminUsers() {
       h('div', { class: 'grow' }, h('strong', {}, u.name, u.id === me.id ? ' (you)' : ''), h('div', { class: 'muted small' }, u.email)),
       h('span', { class: 'tag' }, u.role === 'admin' ? 'Admin' : 'Staff'),
       u.pending ? h('span', { class: 'tag pending' }, 'Hasn’t set password yet') : null,
+      u.twoStep ? h('span', { class: 'tag' }, 'Two-step sign-in') : null,
       u.active ? null : h('span', { class: 'tag' }, 'Deactivated'),
       u.active && u.id !== me.id ? h('button', { onclick: () => sendLink(u) }, u.pending ? 'Get invite link' : 'Get password reset link') : null,
       h('button', { onclick: () => openUserModal(u) }, 'Edit'))),
@@ -1597,7 +1785,8 @@ function openUserModal(user) {
   const isMe = user && user.id === state.config.me.id;
   const err = h('div', { class: 'error hidden' });
   const pwInput = h('input', { name: 'password', type: 'text', autocomplete: 'off' });
-  const pwField = h('label', { class: 'field' + (isNew ? ' hidden' : '') }, isNew ? 'Password' : 'Set a new password (leave blank to keep the current one)', pwInput);
+  const pwField = h('label', { class: 'field' + (isNew ? ' hidden' : '') }, isNew ? 'Password' : 'Set a new password (leave blank to keep the current one)', pwInput,
+    h('span', { class: 'hint' }, `Admins need at least 8 characters. ${PASSWORD_HINT}`));
   const method = isNew ? h('div', { class: 'field' },
     'How will they get their password?',
     h('label', { class: 'check', style: { fontWeight: 400 } },
@@ -1615,6 +1804,8 @@ function openUserModal(user) {
     method,
     pwField,
     isNew || isMe ? null : h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'active', checked: u.active }), 'Account active (untick to block sign-in)'),
+    !isNew && !isMe && u.twoStep ? h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'resetTwoStep' }),
+      'Turn off their two-step sign-in (if they’ve lost their phone and recovery codes)') : null,
     err);
   const save = async () => {
     err.classList.add('hidden');
@@ -1626,6 +1817,7 @@ function openUserModal(user) {
       return err.classList.remove('hidden');
     }
     if (form.active) body.active = form.active.checked;
+    if (form.resetTwoStep?.checked) body.resetTwoStep = true;
     try {
       const result = await api(isNew ? 'admin/users' : `admin/users/${u.id}`, { method: isNew ? 'POST' : 'PUT', body });
       closeModal();
@@ -1794,11 +1986,66 @@ function adminImport() {
 
 function adminGeneral() {
   const input = h('input', { value: state.config.appName });
+  const months = state.config.settings?.retentionMonths || 0;
+  const on = h('input', { type: 'checkbox', checked: months > 0 });
+  const monthsInput = h('input', { type: 'number', min: '1', max: '120', value: String(months || 24), class: 'months', 'aria-label': 'Number of months' });
+  const saveRetention = async () => {
+    const value = on.checked ? Math.max(1, Number(monthsInput.value) || 0) : 0;
+    if (value && !(await confirmDialog('Turn on automatic removal?',
+      `Lost enquiries that haven’t changed for ${value} months will have their names, emails, phone numbers and notes removed. This can’t be undone. The numbers in Summary stay the same.`,
+      'Turn it on', { danger: true }))) return;
+    adminAction(() => api('admin/settings', { method: 'PUT', body: { retentionMonths: value } }), value ? 'Automatic removal is on' : 'Automatic removal is off');
+  };
   return [
-    h('div', { class: 'head' }, h('h2', {}, 'General')),
+    h('div', { class: 'head' }, h('h2', {}, 'General & privacy')),
     h('label', { class: 'field', style: { maxWidth: '400px' } }, 'App / venue name', input),
     h('div', { style: { marginTop: '14px' } },
-      h('button', { class: 'primary', onclick: () => adminAction(() => api('admin/settings', { method: 'PUT', body: { appName: input.value } }), 'Saved') }, 'Save')),
+      h('button', { class: 'primary', onclick: () => adminAction(() => api('admin/settings', { method: 'PUT', body: { appName: input.value } }), 'Saved') }, 'Save name')),
+    h('h3', { style: { marginTop: '32px' } }, 'Remove old contact details'),
+    h('p', { class: 'muted' }, 'Privacy law says not to keep personal details longer than you need them. This removes names, emails, phone numbers and notes from lost enquiries after a while. The numbers in Summary stay the same. It’s off unless you turn it on.'),
+    h('label', { class: 'check retention' }, on, 'Remove contact details from lost enquiries after', monthsInput, 'months'),
+    h('div', { style: { marginTop: '14px' } }, h('button', { class: 'primary', onclick: saveRetention }, 'Save')),
+  ];
+}
+
+// Deleted enquiries can be brought back for 30 days.
+async function adminDeleted() {
+  const { enquiries } = await api('admin/deleted');
+  const restore = (e) => adminAction(async () => {
+    await api(`admin/deleted/${e.id}/restore`, { method: 'POST', body: {} });
+    await refreshEnquiries();
+  }, `“${titleOf(e)}” is back in the list`);
+  const daysLeft = (e) => Math.max(0, RESTORE_DAYS - Math.floor((Date.now() - new Date(e.deleted_at.replace(' ', 'T') + 'Z')) / 86400000));
+  return [
+    h('div', { class: 'head' }, h('h2', {}, 'Recently deleted')),
+    h('p', { class: 'muted' }, `Deleted enquiries stay here for ${RESTORE_DAYS} days in case you need them back. After that they’re removed for good.`),
+    enquiries.length ? enquiries.map((e) => h('div', { class: 'list-row' },
+      h('div', { class: 'grow' }, h('strong', {}, titleOf(e)),
+        h('div', { class: 'muted small' }, `Deleted by ${e.deleted_by_name || 'someone'} on ${fmtDateTime(e.deleted_at)} · ${daysLeft(e)} days left to restore`)),
+      h('button', { class: 'primary', onclick: () => restore(e) }, 'Restore'))) : h('div', { class: 'empty' }, 'Nothing has been deleted in the last 30 days.'),
+  ];
+}
+
+// A read-only record of admin actions: who did what, and when.
+async function adminAudit() {
+  const list = h('div', {});
+  const more = h('button', { class: 'hidden' }, 'Show older');
+  let before = '';
+  const load = async () => {
+    const { entries } = await api(`admin/audit${before ? `?before=${before}` : ''}`);
+    list.append(...entries.map((a) => h('div', { class: 'list-row audit-row' },
+      h('div', { class: 'grow' }, h('strong', {}, a.action), a.detail ? h('div', {}, a.detail) : null),
+      h('div', { class: 'muted small right' }, a.user_name, h('br'), fmtDateTime(a.created_at)))));
+    if (!entries.length && !before) list.append(h('div', { class: 'empty' }, 'Nothing recorded yet.'));
+    before = entries.length ? entries[entries.length - 1].id : before;
+    more.classList.toggle('hidden', entries.length < 100);
+  };
+  more.addEventListener('click', load);
+  await load();
+  return [
+    h('div', { class: 'head' }, h('h2', {}, 'Activity log')),
+    h('p', { class: 'muted' }, 'Changes to accounts, form fields, stages and settings, plus imports, exports and deleted enquiries. This list can’t be edited. Changes to each enquiry are in its own history.'),
+    list, more,
   ];
 }
 
