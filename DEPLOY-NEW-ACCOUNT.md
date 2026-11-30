@@ -8,7 +8,31 @@ These steps install the Wedding Enquiry Tracker in a new Cloudflare account, for
 - **It won't run on ordinary shared web hosting** (cPanel, PHP or WordPress hosting). It needs Cloudflare Workers. Running it on another server would need code changes.
 - **To deploy from a computer:** Node.js 22 or later.
 
-## 1. Deploy to the new account
+> **The dashboard's "Upload" / drag-and-drop option won't work.** It only handles plain static websites, and says *"This uploader does not yet support projects that require a build process"*. Use option A (no terminal) or option B below.
+
+## A. Deploy without a terminal (import from GitHub)
+
+1. **Create the database first, in Australia/Oceania.** In the new Cloudflare account, open **Storage & databases → D1 → Create database**. Name it exactly `wedding-enquiries` and set **Location** to **Oceania**. Do this before step 3, otherwise the deploy creates its own database without a location.
+2. **Make an encryption key** and back it up (password manager, or printed and kept somewhere safe). If you're bringing data across, use the **old site's key** instead.
+   - **Windows:** open PowerShell and paste:
+
+     ```powershell
+     $b = New-Object byte[] 32; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [Convert]::ToBase64String($b)
+     ```
+
+   - **Mac:** open Terminal and paste:
+
+     ```bash
+     openssl rand -base64 32
+     ```
+
+3. Open **Workers & Pages → Create → Import a repository**. Connect GitHub and pick the repository. Leave the build command empty; the deploy command is `npx wrangler deploy`. Choose the branch that has this version of the code. If the pull request isn't merged yet, that's `claude/modest-planck-x3ok54`.
+4. Deploy. The first time, the site shows "This app isn't ready yet: the data encryption key hasn't been set". That's expected, and it means nothing can be saved without the key.
+5. Open the new Worker's **Settings → Variables and secrets → Add**. Choose type **Secret**, name it `DATA_ENCRYPTION_KEY`, paste the key and save. Cloudflare redeploys by itself.
+6. Check **Settings → Bindings**: `DB` should point to the `wedding-enquiries` database you created in step 1.
+7. Open the site. On a fresh database it asks you to create the first admin account. To bring existing enquiries across, do section 2 *before* this step.
+
+## B. Deploy from a computer (terminal)
 
 1. Unzip the package and open a terminal in the folder.
 2. Install and sign in to the **new** account:
@@ -49,8 +73,6 @@ These steps install the Wedding Enquiry Tracker in a new Cloudflare account, for
    ```
 
 7. Open the address it prints. On a fresh database, it asks you to create the first admin account.
-
-Instead of steps 2 to 6, you can put the code in a GitHub repository the organisation owns and use **Workers & Pages → Create → Import a repository**. Do step 3 first, and set the secret in **Settings → Variables and secrets** before the first visit.
 
 ## 2. Bring existing enquiries across (optional)
 
