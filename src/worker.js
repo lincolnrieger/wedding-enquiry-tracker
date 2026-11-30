@@ -53,15 +53,17 @@ export default {
       return env.ASSETS.fetch(request);
     }
     try {
-      await ensureSchema(env.DB);
+      // Never store plaintext: without the key the app refuses to run and says what to fix.
+      // This is checked before anything touches the database, so a new, empty database stays
+      // empty (ready for data to be imported) until the key is set.
       const keyProblem = await loadCipher(env);
       if (keyProblem) {
-        // Never store plaintext: without the key the app refuses to run and says what to fix.
         if (url.pathname === '/api/setup' && request.method === 'GET') {
-          return json({ needsSetup: false, appName: await getAppName(env.DB), configError: keyProblem });
+          return json({ needsSetup: false, appName: 'Wedding Enquiries', configError: keyProblem });
         }
         throw new HttpError(503, keyProblem, { code: 'config' });
       }
+      await ensureSchema(env.DB);
       ctx?.waitUntil(maintenance(env.DB, false).catch((err) => console.error('maintenance', err)));
       return await route(request, env, url);
     } catch (err) {
