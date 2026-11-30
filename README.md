@@ -78,8 +78,6 @@ To deploy from your own computer instead, run `npm install`, then `npx wrangler 
 
 The deploy also sets up a free sign-in rate limiter (`LOGIN_LIMITER` in `wrangler.jsonc`) and a daily clean-up job (the `triggers` cron). Neither needs any setup.
 
-**Moving to another Cloudflare account** (for example one owned by the organisation), including bringing existing enquiries across: see [DEPLOY-NEW-ACCOUNT.md](DEPLOY-NEW-ACCOUNT.md).
-
 ### If a Cloudflare build fails
 
 - **Fails instantly with no log**: Cloudflare couldn't read the repo. In GitHub, open **Settings → Integrations → Applications → Cloudflare Workers and Pages → Configure** and make sure this repo is selected. Then click **Retry build** in Cloudflare.
