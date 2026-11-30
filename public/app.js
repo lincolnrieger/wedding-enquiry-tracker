@@ -31,13 +31,20 @@ function toast(message, isError = false) {
   toast.timer = setTimeout(() => (el.className = 'toast'), 2600);
 }
 
+// Browsers refuse keepalive requests with bodies over 64 KB ("Failed to fetch"), so only small
+// saves use it. Big uploads such as imports never do.
+const KEEPALIVE_MAX_BYTES = 60 * 1024;
+
 async function api(path, { method = 'GET', body } = {}) {
+  const text = body !== undefined ? JSON.stringify(body) : undefined;
+  const small = text === undefined || new Blob([text]).size < KEEPALIVE_MAX_BYTES;
   const res = await fetch('/api/' + path, {
     method,
-    headers: body !== undefined ? { 'content-type': 'application/json' } : {},
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    headers: text !== undefined ? { 'content-type': 'application/json' } : {},
+    body: text,
     credentials: 'same-origin',
-    keepalive: method !== 'GET', // let a save finish even if the tab is closed straight after
+    // Let a small save finish even if the tab is closed straight after.
+    keepalive: method !== 'GET' && small && !path.startsWith('admin/import'),
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== 'login') {
@@ -266,13 +273,35 @@ function setView(view) {
   syncFromServer({ explicit: true });
 }
 
+// Set by the list and board views: redraws only the results under the toolbar, so the
+// search box is never rebuilt while someone is typing in it.
+let redrawResults = null;
+
 function renderApp() {
   if (!state.config) return renderAuth();
   needsRender = false;
-  // Keep the cursor in the search box when the page redraws underneath it.
-  const active = document.activeElement;
-  const searchPos = active?.matches?.('main input[type=search]') ? active.selectionStart : null;
+  redrawResults = null;
   if (state.view === 'admin' && !isAdmin()) state.view = 'list';
+  const views = { list: renderList, board: renderBoard, summary: renderSummary, admin: renderAdmin };
+  const wide = state.view === 'list' || state.view === 'board';
+  $app.replaceChildren(buildHeader(), h('main', { class: wide ? 'wide' : '', 'data-view': state.view }, views[state.view]()));
+  updateSyncStatus();
+}
+
+// Redraw what's on screen after data changes. On the list and board, the toolbar (search box,
+// stage filter) stays the very same element, so focus, cursor and half-typed words are untouched.
+function refresh({ configChanged = false } = {}) {
+  if (!state.config) return;
+  const main = $app.querySelector(':scope > main');
+  if (!redrawResults || !main || main.dataset.view !== state.view) return renderApp();
+  needsRender = false;
+  if (configChanged) $app.querySelector(':scope > header.top')?.replaceWith(buildHeader());
+  updateToolbar();
+  redrawResults();
+  updateSyncStatus();
+}
+
+function buildHeader() {
   const tabs = [
     ['list', 'Enquiries'],
     ['board', 'Board'],
@@ -280,7 +309,7 @@ function renderApp() {
     ...(isAdmin() ? [['admin', 'Admin settings']] : []),
   ];
   const me = state.config.me;
-  const header = h('header', { class: 'top' },
+  return h('header', { class: 'top' },
     h('h1', {}, state.config.appName),
     h('nav', { class: 'tabs' }, tabs.map(([key, label]) =>
       h('button', { class: state.view === key ? 'active' : '', onclick: () => setView(key) }, label))),
@@ -290,16 +319,6 @@ function renderApp() {
       h('span', { class: 'role-badge' }, me.role),
       h('button', { class: 'ghost', onclick: openPasswordModal }, 'Password'),
       h('button', { class: 'ghost', onclick: signOut }, 'Sign out')));
-
-  const views = { list: renderList, board: renderBoard, summary: renderSummary, admin: renderAdmin };
-  const wide = state.view === 'list' || state.view === 'board';
-  $app.replaceChildren(header, h('main', { class: wide ? 'wide' : '' }, views[state.view]()));
-  updateSyncStatus();
-  if (searchPos !== null) {
-    const el = $app.querySelector('main input[type=search]');
-    el?.focus();
-    el?.setSelectionRange(searchPos, searchPos);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -314,7 +333,7 @@ let syncAgain = false;
 let needsRender = false;
 
 // Don't redraw under someone who is mid-way through picking from a dropdown or dragging a card.
-const isInteracting = () => dragging !== null || document.activeElement?.matches?.('main select');
+const isInteracting = () => dragging !== null || !!document.activeElement?.matches?.('main .results select');
 
 function mergeEnquiries(serverList) {
   const me = state.config.me;
@@ -359,7 +378,8 @@ async function syncFromServer({ explicit = false } = {}) {
     const canRedraw = explicit || state.view !== 'admin';
     if ((changed || configChanged || needsRender) && canRedraw) {
       if (isInteracting()) needsRender = true;
-      else renderApp();
+      else if (explicit && state.view === 'admin') renderApp();
+      else refresh({ configChanged });
     }
   } catch {
     // Offline or signed out: api() already handles sign-out; just try again next time.
@@ -457,45 +477,185 @@ async function refreshConfig() {
 // ---------------------------------------------------------------------------
 // Enquiry list
 
+// ---- Search: every word must appear somewhere, in any order. Case, accents and punctuation are
+// ignored, phone numbers compare digits only, and dates match however people tend to write them.
+
+const fold = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const squashText = (s) => fold(s).replace(/[^\p{L}\p{N}]/gu, '');
+const DATE_WORD = /^\d{1,4}[/.-]\d{1,2}([/.-]\d{2,4})?$/;
+
+// All the ways a stored date might be typed: 2026-11-01, 1 Nov 2026, 1/11/2026, 01/11/2026, 1/11/26.
+function dateForms(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return [];
+  const [, y, mo, d] = m;
+  const dd = String(Number(d)), mm = String(Number(mo));
+  const long = MONTH_NAMES[mo - 1], short = long.slice(0, 3);
+  return [iso, `${dd}/${mm}/${y}`, `${d}/${mo}/${y}`, `${dd}/${mm}/${y.slice(2)}`, `${d}/${mo}/${y.slice(2)}`,
+    `${dd} ${short} ${y}`, `${long} ${y}`];
+}
+
+const MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+
+// "1 Nov 2026" or "1 November" is one search term, not three separate words.
+const MONTHS = 'jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec';
+const DATE_PHRASE = new RegExp(`\\b\\d{1,2}\\s+(?:${MONTHS})[a-z]*(?:\\s+\\d{4})?\\b`, 'g');
+
+// Date terms must not sit inside a longer number: "1/11/2026" is not "11/11/2026".
+function includesDate(hay, term) {
+  for (let i = hay.indexOf(term); i !== -1; i = hay.indexOf(term, i + 1)) {
+    if (!/\d/.test(hay[i - 1] || '') && !/\d/.test(hay[i + term.length] || '')) return true;
+  }
+  return false;
+}
+
+function searchIndex(enquiry) {
+  const values = [];
+  for (const f of activeFields()) {
+    const v = enquiry.data[f.key];
+    if (f.type === 'date') values.push(...dateForms(v));
+    else if (f.type === 'checkbox') continue;
+    else values.push(displayValue(f, enquiry.data));
+  }
+  values.push(stageById(enquiry.stage_id)?.name, userById(enquiry.assigned_to)?.name);
+  const texts = values.filter((v) => v !== undefined && v !== null && v !== '').map(String);
+  return {
+    plain: texts.map(fold).join('\n'),
+    squashed: texts.map(squashText).join('\n'),
+    digits: texts.map((t) => t.replace(/\D/g, '')).filter((t) => t.length >= 6).join('\n'),
+  };
+}
+
+function matchesSearch(enquiry, words) {
+  if (!words.length) return true;
+  const idx = searchIndex(enquiry);
+  return words.every((w) => {
+    if (/^#\d+$/.test(w)) return String(enquiry.id) === w.slice(1);
+    if (DATE_WORD.test(w) || /\d\s+[a-z]/.test(w)) return includesDate(idx.plain, normaliseDateTerm(w));
+    if (idx.plain.includes(w)) return true;
+    const sq = squashText(w);
+    if (sq && idx.squashed.includes(sq)) return true;
+    const digits = w.replace(/\D/g, '');
+    return digits.length >= 4 && /^[\d\s()+.-]+$/.test(w) && idx.digits.includes(digits);
+  });
+}
+
+// "1 november 2026" is written "1 nov 2026" in the index; "1.11.2026" and "1-11-2026" mean 1/11/2026.
+function normaliseDateTerm(w) {
+  const m = /^(\d{1,2})\s+([a-z]+)(.*)$/.exec(w);
+  if (m) return `${m[1]} ${m[2].slice(0, 3)}${m[3].replace(/\s+/g, ' ')}`;
+  return /^\d{4}-/.test(w) ? w : w.replace(/[.-]/g, '/');
+}
+
+function searchWords() {
+  const q = fold(state.search);
+  const phrases = q.match(DATE_PHRASE) || [];
+  const rest = q.replace(DATE_PHRASE, ' ');
+  return [...phrases.map((p) => p.replace(/\s+/g, ' ')), ...rest.split(/\s+/).filter(Boolean)];
+}
+
 function filteredEnquiries() {
-  const q = state.search.trim().toLowerCase();
-  const fields = activeFields();
+  const words = searchWords();
   return state.enquiries.filter((e) => {
     if (state.stageFilter && String(e.stage_id) !== state.stageFilter) return false;
-    if (!q) return true;
-    return fields.some((f) => String(displayValue(f, e.data)).toLowerCase().includes(q));
+    return matchesSearch(e, words);
   });
+}
+
+// ---- Toolbar. Built once per visit to the list or board and never rebuilt while you type:
+// phone and tablet keyboards garble words if the box is replaced mid-word.
+
+let searchTimer = null;
+
+function clearSearch() {
+  clearTimeout(searchTimer);
+  state.search = '';
+  const input = $app.querySelector('.search-input');
+  if (input) {
+    input.value = '';
+    input.closest('.search-box')?.classList.remove('has-text');
+    input.focus();
+  }
+  redrawResults?.();
 }
 
 function toolbar(extra) {
-  const search = h('input', {
-    type: 'search', placeholder: 'Search enquiries…', value: state.search,
-    oninput: (e) => {
-      state.search = e.target.value;
-      const pos = e.target.selectionStart;
-      renderApp();
-      const el = $app.querySelector('input[type=search]');
-      el.focus();
-      el.setSelectionRange(pos, pos);
-    },
+  let composing = false;
+  const box = h('div', { class: 'search-box' + (state.search ? ' has-text' : '') });
+  const input = h('input', {
+    type: 'search', class: 'search-input', placeholder: 'Search name, email, phone, date…', value: state.search,
+    'aria-label': 'Search enquiries', autocomplete: 'off', spellcheck: 'false', enterkeyhint: 'search',
   });
-  const stageSel = h('select', { onchange: (e) => { state.stageFilter = e.target.value; renderApp(); } },
-    h('option', { value: '' }, 'All stages'),
-    state.config.stages.map((s) => h('option', { value: String(s.id), selected: state.stageFilter === String(s.id) }, s.name)));
+  const apply = () => {
+    clearTimeout(searchTimer);
+    state.search = input.value;
+    redrawResults?.();
+  };
+  const schedule = () => {
+    box.classList.toggle('has-text', !!input.value);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(apply, 150);
+  };
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => { composing = false; schedule(); });
+  input.addEventListener('input', (e) => { if (!composing && !e.isComposing) schedule(); });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !composing) apply(); });
+  box.append(input, h('button', { type: 'button', class: 'search-clear', 'aria-label': 'Clear search', title: 'Clear search', onclick: clearSearch }, '✕'));
+
+  const stageSel = h('select', { class: 'stage-filter', 'aria-label': 'Show stage', onchange: (e) => { state.stageFilter = e.target.value; redrawResults?.(); } });
+  fillStageFilter(stageSel);
   return h('div', { class: 'toolbar' },
-    search, stageSel, h('div', { class: 'grow' }), extra,
+    box, stageSel, h('div', { class: 'grow' }), extra,
     h('button', { onclick: exportCsv }, 'Export CSV'),
-    h('button', { class: 'primary', onclick: () => openEnquiry(null) }, loadDraft() ? '+ Resume draft enquiry' : '+ Add new enquiry'));
+    h('button', { class: 'primary add-enquiry', onclick: () => openEnquiry(null) }, addButtonLabel()));
 }
 
-function renderList() {
-  const fields = activeFields().filter((f) => f.show_in_list);
-  const tickFields = activeFields().filter((f) => f.type === 'checkbox');
-  const rows = filteredEnquiries();
+const addButtonLabel = () => (loadDraft() ? '+ Resume draft enquiry' : '+ Add new enquiry');
 
+function fillStageFilter(sel) {
+  if (state.stageFilter && !stageById(Number(state.stageFilter))) state.stageFilter = '';
+  sel.replaceChildren(h('option', { value: '' }, 'All stages'),
+    ...state.config.stages.map((s) => h('option', { value: String(s.id) }, s.name)));
+  sel.value = state.stageFilter;
+}
+
+// Bring the toolbar up to date in place (new stages, draft button), without replacing it.
+function updateToolbar() {
+  const sel = $app.querySelector('.stage-filter');
+  if (sel && document.activeElement !== sel) {
+    const wanted = ['', ...state.config.stages.map((s) => `${s.id}:${s.name}`)].join('|');
+    const have = [...sel.options].map((o) => (o.value ? `${o.value}:${o.textContent}` : '')).join('|');
+    if (wanted !== have) fillStageFilter(sel);
+  }
+  const add = $app.querySelector('.add-enquiry');
+  if (add) add.textContent = addButtonLabel();
+}
+
+// Replace a results area while keeping keyboard focus on the same control, if it's redrawn.
+function swapResults(container, nodes) {
+  const key = document.activeElement?.dataset?.fk;
+  container.replaceChildren(...nodes);
+  if (key) container.querySelector(`[data-fk="${CSS.escape(key)}"]`)?.focus();
+}
+
+function noMatches() {
+  if (!state.enquiries.length) {
+    return h('div', { class: 'empty' }, 'No enquiries yet. Click “Add new enquiry” to log the first one.');
+  }
+  if (state.search.trim()) {
+    return h('div', { class: 'empty' },
+      h('p', {}, `No enquiries match “${state.search.trim()}”`),
+      h('button', { class: 'primary big', onclick: clearSearch }, 'Clear search'));
+  }
+  return h('div', { class: 'empty' },
+    h('p', {}, 'No enquiries in this stage.'),
+    h('button', { class: 'primary big', onclick: () => { state.stageFilter = ''; updateToolbar(); fillStageFilter($app.querySelector('.stage-filter')); redrawResults?.(); } }, 'Show all stages'));
+}
+
+function sortRows(rows, fields, tickFields) {
   const { key, dir } = state.sort;
   const sortField = fields.find((f) => f.key === key) || tickFields.find((f) => f.key === key);
-  rows.sort((a, b) => {
+  return rows.sort((a, b) => {
     let va, vb;
     if (key === '_stage') { va = stageById(a.stage_id)?.position ?? 999; vb = stageById(b.stage_id)?.position ?? 999; }
     else if (sortField) { va = sortValue(sortField, a.data); vb = sortValue(sortField, b.data); }
@@ -505,44 +665,53 @@ function renderList() {
     if (vb === null || vb === undefined) return -1;
     return (va < vb ? -1 : 1) * dir;
   });
+}
 
-  const sortHead = (label, k, cls = '') => h('th', {
-    class: cls,
-    onclick: () => { state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : 1 }; renderApp(); },
-  }, label, state.sort.key === k ? (state.sort.dir === 1 ? ' ▲' : ' ▼') : '');
+function renderList() {
+  const count = h('span', { class: 'muted result-count', 'aria-live': 'polite' });
+  const results = h('div', { class: 'card table-wrap results' });
 
-  const tickCols = tickFields.filter((f) => !f.show_in_list);
-  const table = h('table', {},
-    h('thead', {}, h('tr', {},
-      sortHead('Stage', '_stage'),
-      fields.map((f) => sortHead(f.label, f.key, f.type === 'checkbox' ? 'center' : '')),
-      tickCols.length ? h('th', { class: 'nosort' }, 'Checklist') : null)),
-    h('tbody', {}, rows.map((e) => h('tr', { onclick: () => openEnquiry(e) },
-      h('td', { onclick: (ev) => ev.stopPropagation() }, stageSelect(e)),
-      fields.map((f) => f.type === 'checkbox' ? tickCell(e, f) : h('td', {}, displayValue(f, e.data))),
-      tickCols.length ? h('td', { onclick: (ev) => ev.stopPropagation() }, h('div', { class: 'ticks' }, tickCols.map((f) => tickChip(e, f)))) : null))));
+  redrawResults = () => {
+    const fields = activeFields().filter((f) => f.show_in_list);
+    const tickFields = activeFields().filter((f) => f.type === 'checkbox');
+    const rows = sortRows(filteredEnquiries(), fields, tickFields);
+    count.textContent = `${rows.length} of ${state.enquiries.length}`;
+    if (!rows.length) return swapResults(results, [noMatches()]);
 
-  return h('div', {},
-    toolbar(h('span', { class: 'muted' }, `${rows.length} of ${state.enquiries.length}`)),
-    h('div', { class: 'card table-wrap' },
-      rows.length ? table : h('div', { class: 'empty' },
-        state.enquiries.length ? 'No enquiries match your filters.' : 'No enquiries yet — click “Add new enquiry” to log the first one.')));
+    const sortHead = (label, k, cls = '') => h('th', {
+      class: cls,
+      onclick: () => { state.sort = { key: k, dir: state.sort.key === k ? -state.sort.dir : 1 }; redrawResults(); },
+    }, label, state.sort.key === k ? (state.sort.dir === 1 ? ' ▲' : ' ▼') : '');
+
+    const tickCols = tickFields.filter((f) => !f.show_in_list);
+    swapResults(results, [h('table', {},
+      h('thead', {}, h('tr', {},
+        sortHead('Stage', '_stage'),
+        fields.map((f) => sortHead(f.label, f.key, f.type === 'checkbox' ? 'center' : '')),
+        tickCols.length ? h('th', { class: 'nosort' }, 'Checklist') : null)),
+      h('tbody', {}, rows.map((e) => h('tr', { onclick: () => openEnquiry(e) },
+        h('td', { onclick: (ev) => ev.stopPropagation() }, stageSelect(e)),
+        fields.map((f) => f.type === 'checkbox' ? tickCell(e, f) : h('td', {}, displayValue(f, e.data))),
+        tickCols.length ? h('td', { onclick: (ev) => ev.stopPropagation() }, h('div', { class: 'ticks' }, tickCols.map((f) => tickChip(e, f)))) : null))))]);
+  };
+  redrawResults();
+  return h('div', {}, toolbar(count), results);
 }
 
 function stageSelect(enquiry) {
   const stage = stageById(enquiry.stage_id);
-  const sel = h('select', {
-    class: 'stage-select',
+  return h('select', {
+    class: 'stage-select', 'data-fk': `stage-${enquiry.id}`, 'aria-label': `Stage for ${titleOf(enquiry)}`,
     style: stage ? { color: stage.color, borderColor: stage.color + '88', background: stage.color + '14' } : {},
     onchange: (e) => quickUpdate(enquiry, { stage_id: Number(e.target.value) }),
   }, state.config.stages.map((s) => h('option', { value: s.id, selected: s.id === enquiry.stage_id }, s.name)));
-  return sel;
 }
 
 function tickCell(enquiry, field) {
   return h('td', { class: 'center', onclick: (e) => e.stopPropagation() },
     h('input', {
-      type: 'checkbox', checked: !!enquiry.data[field.key], title: field.label,
+      type: 'checkbox', checked: !!enquiry.data[field.key], title: field.label, 'aria-label': field.label,
+      'data-fk': `tick-${enquiry.id}-${field.key}`,
       onchange: (e) => quickUpdate(enquiry, { data: { [field.key]: e.target.checked } }),
     }));
 }
@@ -551,6 +720,7 @@ function tickChip(enquiry, field) {
   const on = !!enquiry.data[field.key];
   return h('button', {
     type: 'button', class: 'tick-chip' + (on ? ' on' : ''), title: on ? `Untick “${field.label}”` : `Tick “${field.label}”`,
+    'aria-pressed': String(on), 'data-fk': `chip-${enquiry.id}-${field.key}`,
     onclick: (ev) => {
       ev.stopPropagation(); // on the board, ticking shouldn't also open the enquiry
       quickUpdate(enquiry, { data: { [field.key]: !on } });
@@ -560,58 +730,104 @@ function tickChip(enquiry, field) {
 
 function quickUpdate(enquiry, body) {
   applyLocal(enquiry, body);
-  renderApp();
+  refresh();
   queueSave(enquiry, async () => {
     const { enquiry: saved } = await api(`enquiries/${enquiry.id}`, { method: 'PATCH', body });
     settle(enquiry, saved);
   });
 }
 
+// "Move to ▾": the touch-friendly way to change stage (drag-and-drop doesn't work on iPads or phones).
+function pickStage(enquiry, currentId = enquiry?.stage_id) {
+  return new Promise((resolve) => {
+    const done = (value) => {
+      box.remove();
+      document.removeEventListener('keydown', onKey, true);
+      resolve(value);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } };
+    const box = h('div', { class: 'choice-overlay', onmousedown: (e) => { if (e.target === box) done(null); } },
+      h('div', { class: 'modal narrow', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Move to stage' },
+        h('div', { class: 'modal-head' }, h('h2', {}, enquiry ? `Move “${titleOf(enquiry)}” to…` : 'Move to…'),
+          h('button', { class: 'ghost icon', 'aria-label': 'Close', onclick: () => done(null) }, '✕')),
+        h('div', { class: 'modal-body stage-picker' }, state.config.stages.map((s) =>
+          h('button', {
+            class: 'stage-choice' + (s.id === currentId ? ' current' : ''), disabled: s.id === currentId,
+            style: { borderLeftColor: s.color }, onclick: () => done(s.id),
+          }, h('span', { class: 'dot', style: { background: s.color } }), s.name, s.id === currentId ? h('span', { class: 'muted small' }, ' (now)') : null)))));
+    document.body.append(box);
+    document.addEventListener('keydown', onKey, true);
+    box.querySelector('.stage-choice:not([disabled])')?.focus();
+  });
+}
+
+function moveButton(enquiry, onPick, currentId = () => enquiry?.stage_id) {
+  return h('button', {
+    type: 'button', class: 'move-btn', 'data-fk': `move-${enquiry?.id}`,
+    onclick: async (ev) => {
+      ev.stopPropagation();
+      const id = await pickStage(enquiry, currentId());
+      if (id) onPick(id);
+    },
+  }, 'Move to ▾');
+}
+
 // ---------------------------------------------------------------------------
-// Board (drag cards between stages)
+// Board: drag cards between stages with a mouse, or use "Move to ▾" on any screen.
 
 let dragging = null;
 
 function renderBoard() {
-  const rows = filteredEnquiries();
-  const listFields = activeFields().filter((f) => f.show_in_list && f.type !== 'checkbox').slice(1, 4);
-  const ticks = activeFields().filter((f) => f.type === 'checkbox');
+  const count = h('span', { class: 'muted result-count', 'aria-live': 'polite' });
+  const results = h('div', { class: 'results' });
 
-  const columns = state.config.stages.map((stage) => {
-    const items = rows.filter((e) => e.stage_id === stage.id);
-    const body = h('div', { class: 'column-body' }, items.map((e) =>
-      h('div', {
-        class: 'board-card', draggable: 'true',
-        ondragstart: (ev) => { dragging = e; ev.dataTransfer.setData('text/plain', ''); },
-        ondragend: () => { dragging = null; if (needsRender) renderApp(); },
-        onclick: () => openEnquiry(e),
-      },
-        h('div', { class: 'title' }, titleOf(e)),
-        h('div', { class: 'meta' }, listFields.map((f) => {
-          const v = displayValue(f, e.data);
-          return v !== '' ? h('span', {}, `${f.label}: ${v}`) : null;
-        })),
-        ticks.length ? h('div', { class: 'ticks' }, ticks.map((f) => tickChip(e, f))) : null)));
-    const col = h('div', { class: 'column' },
-      h('div', { class: 'column-head' }, h('span', { class: 'dot pill', style: { background: stage.color, width: '10px', height: '10px', padding: 0 } }), stage.name, h('span', { class: 'count' }, items.length)),
-      body);
-    col.addEventListener('dragover', (ev) => { ev.preventDefault(); col.classList.add('drag-over'); });
-    col.addEventListener('dragleave', () => col.classList.remove('drag-over'));
-    col.addEventListener('drop', (ev) => {
-      ev.preventDefault();
-      col.classList.remove('drag-over');
-      const e = dragging;
-      dragging = null;
-      if (e && e.stage_id !== stage.id) quickUpdate(e, { stage_id: stage.id });
+  redrawResults = () => {
+    const rows = filteredEnquiries();
+    count.textContent = `${rows.length} of ${state.enquiries.length}`;
+    if (!rows.length) return swapResults(results, [h('div', { class: 'card' }, noMatches())]);
+    const listFields = activeFields().filter((f) => f.show_in_list && f.type !== 'checkbox').slice(1, 4);
+    const ticks = activeFields().filter((f) => f.type === 'checkbox');
+
+    const columns = state.config.stages.map((stage) => {
+      const items = rows.filter((e) => e.stage_id === stage.id);
+      const body = h('div', { class: 'column-body' }, items.map((e) =>
+        h('div', {
+          class: 'board-card', draggable: 'true',
+          ondragstart: (ev) => { dragging = e; ev.dataTransfer.setData('text/plain', ''); },
+          ondragend: () => { dragging = null; if (needsRender) refresh(); },
+          onclick: () => openEnquiry(e),
+        },
+          h('div', { class: 'title' }, titleOf(e)),
+          h('div', { class: 'meta' }, listFields.map((f) => {
+            const v = displayValue(f, e.data);
+            return v !== '' ? h('span', {}, `${f.label}: ${v}`) : null;
+          })),
+          ticks.length ? h('div', { class: 'ticks' }, ticks.map((f) => tickChip(e, f))) : null,
+          h('div', { class: 'card-actions' }, moveButton(e, (id) => quickUpdate(e, { stage_id: id }))))));
+      const col = h('div', { class: 'column' },
+        h('div', { class: 'column-head' }, h('span', { class: 'dot pill', style: { background: stage.color, width: '10px', height: '10px', padding: 0 } }), stage.name, h('span', { class: 'count' }, items.length)),
+        body);
+      col.addEventListener('dragover', (ev) => { ev.preventDefault(); col.classList.add('drag-over'); });
+      col.addEventListener('dragleave', () => col.classList.remove('drag-over'));
+      col.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        col.classList.remove('drag-over');
+        const e = dragging;
+        dragging = null;
+        if (e && e.stage_id !== stage.id) quickUpdate(e, { stage_id: stage.id });
+      });
+      return col;
     });
-    return col;
-  });
 
-  const unstaged = rows.filter((e) => !stageById(e.stage_id));
-  return h('div', {},
-    toolbar(h('span', { class: 'muted' }, 'Drag cards between columns to move them along')),
-    h('div', { class: 'board' }, columns),
-    unstaged.length ? h('p', { class: 'muted' }, `${unstaged.length} enquiries have no stage — find them in the Enquiries tab.`) : null);
+    const unstaged = rows.filter((e) => !stageById(e.stage_id));
+    // Keep the board's sideways scroll position when it's redrawn.
+    const scroll = results.querySelector('.board')?.scrollLeft || 0;
+    swapResults(results, [h('div', { class: 'board' }, columns),
+      unstaged.length ? h('p', { class: 'muted' }, `${unstaged.length} enquiries have no stage. Find them in the Enquiries tab.`) : null].filter(Boolean));
+    results.querySelector('.board').scrollLeft = scroll;
+  };
+  redrawResults();
+  return h('div', {}, toolbar(count), h('p', { class: 'muted small board-hint' }, 'Use “Move to ▾” on a card to change its stage. With a mouse, you can also drag cards between columns.'), results);
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +1085,14 @@ function openEnquiry(enquiry) {
       el.textContent = fmtDuration(durationValue(f, current)) || 'Calculated automatically';
     }
   };
+  // Stage pill and "Move to ▾" in the form header; picking a stage works like choosing it in the form.
+  const stageEl = form.elements.stage_id;
+  const pillBox = h('span', {}, stagePill(stageById(Number(stageEl.value))));
+  stageEl.addEventListener('change', () => pillBox.replaceChildren(stagePill(stageById(Number(stageEl.value)))));
+  const headStage = () => [pillBox, moveButton(enquiry, (id) => {
+    stageEl.value = String(id);
+    stageEl.dispatchEvent(new Event('change', { bubbles: true }));
+  }, () => Number(stageEl.value))];
   const status = h('span', { class: 'save-state muted small' });
   let timer = null;
 
@@ -896,7 +1120,7 @@ function openEnquiry(enquiry) {
         const { enquiry: saved } = await api(`enquiries/${enquiry.id}`, { method: 'PATCH', body: diff });
         settle(enquiry, saved);
       }).then(() => { if (!timer && status.textContent === 'Saving…') status.textContent = '✓ All changes saved'; });
-      if (!isInteracting()) renderApp(); else needsRender = true;
+      if (!isInteracting()) refresh(); else needsRender = true;
       return true;
     };
     flushOpenForm = autosave;
@@ -923,7 +1147,7 @@ function openEnquiry(enquiry) {
       status,
       h('button', { class: 'primary', onclick: () => closeModal() }, 'Done'),
     ];
-    modal(titleOf(enquiry), [form, activityPanel(enquiry)], footer, { headExtra: stagePill(stageById(enquiry.stage_id)), guard });
+    modal(titleOf(enquiry), [form, activityPanel(enquiry)], footer, { headExtra: headStage(), guard });
     return;
   }
 
@@ -976,7 +1200,7 @@ function openEnquiry(enquiry) {
     clearDraft();
     toast('Enquiry added');
     closeModal(true);
-    renderApp();
+    refresh();
     return true;
   };
   form.addEventListener('submit', (e) => { e.preventDefault(); create(); });
@@ -993,12 +1217,12 @@ function openEnquiry(enquiry) {
       if (choice === 'add') create();
       else if (choice === 'draft') {
         closeModal(true);
-        renderApp();
+        refresh();
         toast('Draft kept. Click “Resume draft enquiry” to carry on.');
       } else if (choice === 'discard') {
         clearDraft();
         closeModal(true);
-        renderApp();
+        refresh();
       }
     });
     return false;
@@ -1012,7 +1236,7 @@ function openEnquiry(enquiry) {
     h('button', { onclick: () => closeModal() }, 'Cancel'),
     h('button', { class: 'primary', onclick: create }, 'Add enquiry'),
   ];
-  modal('New enquiry', [restored, form], footer, { guard });
+  modal('New enquiry', [restored, form], footer, { guard, headExtra: headStage() });
 }
 
 function readForm(form) {
@@ -1060,7 +1284,7 @@ function deleteEnquiry(enquiry) {
   if (!confirm(`Delete "${titleOf(enquiry)}"? This can't be undone.`)) return;
   state.enquiries = state.enquiries.filter((e) => e !== enquiry);
   closeModal(true);
-  renderApp();
+  refresh();
   toast('Enquiry deleted');
   queueSave(enquiry, () => api(`enquiries/${enquiry.id}`, { method: 'DELETE', body: {} }));
 }
@@ -1068,11 +1292,18 @@ function deleteEnquiry(enquiry) {
 // ---------------------------------------------------------------------------
 // CSV export
 
+// Enquiry text often comes from public web forms. Text starting with = + - @ (or a tab / carriage
+// return) would run as a formula in Excel, so it gets a leading apostrophe to keep it plain text.
+function safeCell(v) {
+  if (typeof v !== 'string') return v;
+  return /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+}
+
 function exportCsv() {
   const fields = activeFields();
   const esc = (v) => {
     const s = String(v ?? '');
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   const header = ['Stage', 'Assigned to', ...fields.map((f) => f.label), 'Created'];
   const lines = [header.map(esc).join(',')];
@@ -1086,7 +1317,7 @@ function exportCsv() {
         return e.data[f.key];
       }),
       e.created_at,
-    ].map(esc).join(','));
+    ].map(safeCell).map(esc).join(','));
   }
   const blob = new Blob(['﻿' + lines.join('\r\n')], { type: 'text/csv' });
   const a = h('a', { href: URL.createObjectURL(blob), download: `wedding-enquiries-${new Date().toLocaleDateString('en-CA')}.csv` });
@@ -1475,6 +1706,27 @@ function loadImportFile(file) {
   reader.readAsText(file);
 }
 
+// Split import rows into batches of at most 100 rows and about 48 KB each, so every request
+// stays small however long the comments are.
+const IMPORT_BATCH_ROWS = 100;
+const IMPORT_BATCH_BYTES = 48 * 1024;
+function importBatches(rows) {
+  const batches = [];
+  let batch = [], size = 0;
+  for (const row of rows) {
+    const bytes = new Blob([JSON.stringify(row)]).size + 1;
+    if (batch.length && (batch.length >= IMPORT_BATCH_ROWS || size + bytes > IMPORT_BATCH_BYTES)) {
+      batches.push(batch);
+      batch = [];
+      size = 0;
+    }
+    batch.push(row);
+    size += bytes;
+  }
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
 function adminImport() {
   const intro = [
     h('div', { class: 'head' }, h('h2', {}, 'Import enquiries')),
@@ -1503,9 +1755,9 @@ function adminImport() {
     btn.disabled = true;
     let done = 0;
     try {
-      for (let i = 0; i < payload.length; i += 100) {
+      for (const batch of importBatches(payload)) {
         status.textContent = `Importing… ${done} of ${payload.length}`;
-        const r = await api('admin/import', { method: 'POST', body: { rows: payload.slice(i, i + 100) } });
+        const r = await api('admin/import', { method: 'POST', body: { rows: batch } });
         done += r.imported;
       }
       importState = null;
