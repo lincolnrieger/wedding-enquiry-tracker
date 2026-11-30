@@ -13,7 +13,7 @@ These steps install the Wedding Enquiry Tracker in a new Cloudflare account, for
 ## A. Deploy without a terminal (import from GitHub)
 
 1. **Create the database first, in Australia/Oceania.** In the new Cloudflare account, open **Storage & databases → D1 → Create database**. Name it exactly `wedding-enquiries` and set **Location** to **Oceania**. Do this before step 3, otherwise the deploy creates its own database without a location.
-2. **Make an encryption key** and back it up (password manager, or printed and kept somewhere safe). If you're bringing data across, use the **old site's key** instead.
+2. **Make an encryption key** and back it up (password manager, or printed and kept somewhere safe). If you're bringing data across and the old site already has a `DATA_ENCRYPTION_KEY`, use **that same key** instead.
    - **Windows:** open PowerShell and paste:
 
      ```powershell
@@ -27,7 +27,7 @@ These steps install the Wedding Enquiry Tracker in a new Cloudflare account, for
      ```
 
 3. Open **Workers & Pages → Create → Import a repository**. Connect GitHub and pick the repository. Leave the build command empty; the deploy command is `npx wrangler deploy`. Choose the branch that has this version of the code. If the pull request isn't merged yet, that's `claude/modest-planck-x3ok54`.
-4. Deploy. The first time, the site shows "This app isn't ready yet: the data encryption key hasn't been set". That's expected, and it means nothing can be saved without the key.
+4. Deploy. Until the key is set, the site only shows "This app isn't ready yet: the data encryption key hasn't been set". That's expected. Nothing is saved, and the database isn't touched.
 5. Open the new Worker's **Settings → Variables and secrets → Add**. Choose type **Secret**, name it `DATA_ENCRYPTION_KEY`, paste the key and save. Cloudflare redeploys by itself.
 6. Check **Settings → Bindings**: `DB` should point to the `wedding-enquiries` database you created in step 1.
 7. Open the site. On a fresh database it asks you to create the first admin account. To bring existing enquiries across, do section 2 *before* this step.
