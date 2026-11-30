@@ -23,12 +23,20 @@ function h(tag, attrs, ...children) {
 
 const $app = document.getElementById('app');
 
-function toast(message, isError = false) {
+// A short message at the bottom of the screen. With `undo`, it shows an Undo button for 8 seconds,
+// so mistakes (a wrong stage, a tick, a delete) are one tap to put right. `actions` adds more buttons.
+function toast(message, isError = false, { undo, actions = [] } = {}) {
   const el = document.getElementById('toast');
-  el.textContent = message;
-  el.className = 'toast show' + (isError ? ' error' : '');
+  const buttons = [...actions];
+  if (undo) buttons.push(['Undo', undo]);
+  el.replaceChildren(h('span', {}, message), ...buttons.map(([label, fn]) => h('button', {
+    type: 'button', class: 'toast-btn',
+    onclick: () => { hide(); fn(); },
+  }, label)));
+  el.className = 'toast show' + (isError ? ' error' : '') + (buttons.length ? ' has-actions' : '');
+  const hide = () => { el.className = 'toast'; clearTimeout(toast.timer); };
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (el.className = 'toast'), 2600);
+  toast.timer = setTimeout(hide, buttons.length ? 8000 : 3000);
 }
 
 // Browsers refuse keepalive requests with bodies over 64 KB ("Failed to fetch"), so only small
@@ -38,14 +46,21 @@ const KEEPALIVE_MAX_BYTES = 60 * 1024;
 async function api(path, { method = 'GET', body } = {}) {
   const text = body !== undefined ? JSON.stringify(body) : undefined;
   const small = text === undefined || new Blob([text]).size < KEEPALIVE_MAX_BYTES;
-  const res = await fetch('/api/' + path, {
-    method,
-    headers: text !== undefined ? { 'content-type': 'application/json' } : {},
-    body: text,
-    credentials: 'same-origin',
-    // Let a small save finish even if the tab is closed straight after.
-    keepalive: method !== 'GET' && small && !path.startsWith('admin/import'),
-  });
+  let res;
+  try {
+    res = await fetch('/api/' + path, {
+      method,
+      headers: text !== undefined ? { 'content-type': 'application/json' } : {},
+      body: text,
+      credentials: 'same-origin',
+      // Let a small save finish even if the tab is closed straight after.
+      keepalive: method !== 'GET' && small && !path.startsWith('admin/import'),
+    });
+  } catch {
+    const err = new Error('Can’t reach the internet. Check your connection and try again.');
+    err.offline = true;
+    throw err;
+  }
   const data = await res.json().catch(() => ({}));
   if (data.code === 'config') {
     renderConfigError(data.error);
@@ -56,7 +71,11 @@ async function api(path, { method = 'GET', body } = {}) {
     renderAuth();
     throw new Error(data.error || 'Please sign in.');
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    throw new Error(res.status >= 500 || !data.error
+      ? 'Something went wrong saving that. Please try again.'
+      : data.error);
+  }
   return data;
 }
 
@@ -66,7 +85,7 @@ async function api(path, { method = 'GET', body } = {}) {
 const state = {
   config: null, // { appName, fields, stages, users, me }
   enquiries: [],
-  view: localStorage.getItem('wet_view') || 'list',
+  view: 'today', // everyone starts on Today: what needs doing
   adminTab: 'fields',
   search: '',
   stageFilter: '',
@@ -137,7 +156,7 @@ function sortValue(field, data) {
 
 function stagePill(stage) {
   if (!stage) return h('span', { class: 'muted' }, '—');
-  return h('span', { class: 'pill', style: { background: stage.color + '22', color: stage.color, borderColor: stage.color + '55' } },
+  return h('span', { class: 'pill', style: { background: stage.color + '1f', borderColor: stage.color + '66' } },
     h('span', { class: 'dot', style: { background: stage.color } }), stage.name);
 }
 
@@ -314,24 +333,40 @@ function renderSetup(appName) {
 
 function setView(view) {
   state.view = view;
-  try { localStorage.setItem('wet_view', view); } catch {}
   renderApp();
+  window.scrollTo(0, 0);
   syncFromServer({ explicit: true });
 }
 
-// Set by the list and board views: redraws only the results under the toolbar, so the
-// search box is never rebuilt while someone is typing in it.
+// Set by the Today, list and board views: redraws only the results, so the search box
+// is never rebuilt while someone is typing in it.
 let redrawResults = null;
+
+const TABS = () => [
+  ['today', 'Today'],
+  ['list', 'Enquiries'],
+  ['board', 'Board'],
+  ['summary', 'Summary'],
+  ...(isAdmin() ? [['admin', 'Admin settings', 'Settings']] : []),
+];
 
 function renderApp() {
   if (!state.config) return renderAuth();
   needsRender = false;
   redrawResults = null;
-  if (state.view === 'admin' && !isAdmin()) state.view = 'list';
-  const views = { list: renderList, board: renderBoard, summary: renderSummary, admin: renderAdmin };
+  visibleIds = () => new Set();
+  if (state.view === 'admin' && !isAdmin()) state.view = 'today';
+  const views = { today: renderToday, list: renderList, board: renderBoard, summary: renderSummary, admin: renderAdmin };
+  if (!views[state.view]) state.view = 'today';
   const wide = state.view === 'list' || state.view === 'board';
-  $app.replaceChildren(buildHeader(), h('main', { class: wide ? 'wide' : '', 'data-view': state.view }, views[state.view]()));
+  const showAdd = ['today', 'list', 'board'].includes(state.view);
+  $app.replaceChildren(
+    buildHeader(),
+    h('main', { class: wide ? 'wide' : '', 'data-view': state.view }, views[state.view]()),
+    bottomNav(),
+    showAdd ? h('button', { class: 'fab primary', onclick: () => openEnquiry(null), 'aria-label': 'Add an enquiry' }, '+ Add enquiry') : null);
   updateSyncStatus();
+  updateDraftBanner();
 }
 
 // Redraw what's on screen after data changes. On the list and board, the toolbar (search box,
@@ -343,29 +378,240 @@ function refresh({ configChanged = false } = {}) {
   needsRender = false;
   if (configChanged) $app.querySelector(':scope > header.top')?.replaceWith(buildHeader());
   updateToolbar();
+  updateDraftBanner();
   redrawResults();
   updateSyncStatus();
 }
 
 function buildHeader() {
-  const tabs = [
-    ['list', 'Enquiries'],
-    ['board', 'Board'],
-    ['summary', 'Summary'],
-    ...(isAdmin() ? [['admin', 'Admin settings']] : []),
-  ];
   const me = state.config.me;
   return h('header', { class: 'top' },
     h('h1', {}, state.config.appName),
-    h('nav', { class: 'tabs' }, tabs.map(([key, label]) =>
-      h('button', { class: state.view === key ? 'active' : '', onclick: () => setView(key) }, label))),
+    h('nav', { class: 'tabs', 'aria-label': 'Main' }, TABS().map(([key, label]) =>
+      h('button', { class: state.view === key ? 'active' : '', 'aria-current': state.view === key ? 'page' : null, onclick: () => setView(key) }, label))),
     h('div', { class: 'user-menu' },
-      h('button', { id: 'sync-status', class: 'ghost sync-status', title: 'Check for changes now', onclick: () => syncFromServer({ explicit: true }) }),
+      h('div', { id: 'save-status', class: 'save-status', role: 'status', 'aria-live': 'polite' }),
       // Staff share venue computers, so whoever is signed in is always shown.
       h('button', { class: 'account-btn', 'aria-haspopup': 'menu', 'aria-label': `Signed in as ${me.name}. Account menu`, onclick: openAccountMenu },
         h('span', { class: 'avatar', 'aria-hidden': 'true' }, initials(me.name)),
         h('span', { class: 'who' }, h('strong', {}, me.name), h('span', { class: 'muted small' }, me.role === 'admin' ? 'Admin' : 'Wedding staff')),
-        h('span', { 'aria-hidden': 'true' }, '▾'))));
+        h('span', { class: 'caret', 'aria-hidden': 'true' }, '▾'))));
+}
+
+// On phones the tabs sit at the bottom of the screen, within reach of a thumb.
+function bottomNav() {
+  return h('nav', { class: 'bottom-nav', 'aria-label': 'Main' }, TABS().map(([key, label, short]) =>
+    h('button', { class: state.view === key ? 'active' : '', 'aria-current': state.view === key ? 'page' : null, onclick: () => setView(key) }, short || label)));
+}
+
+// The heading and one-line tip at the top of every tab.
+function pageHead(title, tip, ...extra) {
+  return h('div', { class: 'page-head' },
+    h('div', { class: 'grow' }, h('h2', {}, title), h('p', { class: 'tip' }, tip)),
+    ...extra);
+}
+
+// "You have an unfinished enquiry" — shown on Today, Enquiries and Board while one is saved on this device.
+function draftBanner() {
+  return h('div', { class: 'draft-banner page-draft hidden', role: 'status' });
+}
+function updateDraftBanner() {
+  const el = $app.querySelector('.page-draft');
+  if (!el) return;
+  const draft = loadDraft();
+  el.classList.toggle('hidden', !draft);
+  if (!draft) return el.replaceChildren();
+  const name = draft.body.data?.[activeFields().find((f) => f.type === 'text')?.key] || 'a new couple';
+  el.replaceChildren(
+    h('span', {}, `You started adding an enquiry for ${name} but didn’t finish. It’s saved on this device.`),
+    h('span', { class: 'actions' },
+      h('button', { class: 'primary', onclick: () => openEnquiry(null) }, 'Finish it'),
+      h('button', { onclick: () => throwAwayDraft() }, 'Throw it away')));
+}
+
+function throwAwayDraft() {
+  const draft = loadDraft();
+  clearDraft();
+  refresh();
+  toast('Unfinished enquiry thrown away', false, { undo: () => { storeDraft(draft.body); refresh(); } });
+}
+
+// ---------------------------------------------------------------------------
+// Workflow helpers: what "next" means for an enquiry, and which ticks go with which stage.
+// Stages are fully editable, so these work from stage order and flags, using names only as hints.
+
+const todayIso = () => new Date().toLocaleDateString('en-CA');
+const fieldByKey = (key) => activeFields().find((f) => f.key === key);
+const flowStages = () => state.config.stages.filter((s) => !s.is_lost);
+const firstStage = () => flowStages()[0] || state.config.stages[0];
+const wonStage = () => state.config.stages.find((s) => s.is_won);
+const stageIndex = (id) => flowStages().findIndex((s) => s.id === id);
+const respondedStage = () => flowStages()[1] && !flowStages()[1].is_won ? flowStages()[1] : null;
+const tourBookedStage = () => flowStages().find((s) => /tour/i.test(s.name) && /book/i.test(s.name)) || null;
+// The step just before "booked": people have toured but not yet signed.
+const touredStage = () => {
+  const flow = flowStages();
+  const won = flow.findIndex((s) => s.is_won);
+  return flow.find((s) => /toured/i.test(s.name)) || (won > 1 ? flow[won - 1] : null);
+};
+
+function nextStage(stageId) {
+  const flow = flowStages();
+  const i = flow.findIndex((s) => s.id === stageId);
+  if (i < 0 || flow[i].is_won) return null;
+  return flow[i + 1] || null;
+}
+
+function nextStepLabel(target) {
+  const n = target.name.toLowerCase();
+  if (target.is_won) return '✓ Mark as booked';
+  if (/respond|repl/.test(n)) return '✓ Mark as replied';
+  if (/toured/.test(n)) return '✓ Mark as toured';
+  if (/tour/.test(n)) return '✓ Tour is booked';
+  return `✓ Move on`;
+}
+
+const dateOfEnquiry = (e) => e.data.date_of_enquiry || e.data[activeFields().find((f) => f.type === 'date')?.key] || e.created_at?.slice(0, 10);
+const tourDateField = () => fieldByKey('tour_date') || activeFields().find((f) => f.type === 'date' && /tour/i.test(f.label) && !/confirm/i.test(f.label));
+
+// Ticks and dates that go with moving to a stage, filled in only if they're empty.
+function stageSideEffects(enquiry, target) {
+  const data = {};
+  const set = (key, value) => { if (fieldByKey(key) && !enquiry.data[key]) data[key] = value; };
+  if (respondedStage() && target.id === respondedStage().id) {
+    set('responded', true);
+    set('date_of_response', todayIso());
+  }
+  if (target.is_won) set('booking_confirmed', todayIso());
+  return data;
+}
+
+// After a tick or a date, suggest the stage that usually goes with it.
+function suggestedStage(enquiry, keys) {
+  const idx = stageIndex(enquiry.stage_id);
+  if (idx < 0) return null;
+  const has = (k) => keys.includes(k) && enquiry.data[k];
+  const r = respondedStage(), t = tourBookedStage(), w = wonStage();
+  if (w && !stageById(enquiry.stage_id)?.is_won && (has('booking_confirmed') || has('deposit_paid'))) return w;
+  if (t && (has('tour_date') || has('tour_confirmed')) && idx < stageIndex(t.id)) return t;
+  if (r && (has('responded') || has('date_of_response')) && idx < stageIndex(r.id)) return r;
+  return null;
+}
+
+// Move an enquiry along (with its matching ticks), with an Undo button.
+function advanceStage(enquiry, target = nextStage(enquiry.stage_id)) {
+  if (!target) return;
+  const patch = { stage_id: target.id };
+  const data = stageSideEffects(enquiry, target);
+  if (Object.keys(data).length) patch.data = data;
+  quickUpdate(enquiry, patch, { message: `“${titleOf(enquiry)}” moved to ${target.name}` });
+}
+
+// ---------------------------------------------------------------------------
+// Today: one card per question, each item with one obvious button.
+
+const expandedCards = new Map(); // card → how many items to show
+const daysAgo = (iso) => (iso ? daysBetween(iso, todayIso()) : null);
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const shortDay = (iso) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString('en-AU', { weekday: 'long', day: 'numeric', month: 'short' });
+};
+
+function todayLists() {
+  const all = state.enquiries.filter((e) => e.id != null);
+  const first = firstStage(), toured = touredStage(), tourField = tourDateField();
+  const today = todayIso();
+  const weekEnd = new Date(Date.now() + 6 * 86400000).toLocaleDateString('en-CA');
+
+  const needsReply = all
+    .filter((e) => e.stage_id === first?.id && !e.data.responded)
+    .map((e) => ({ e, days: daysAgo(dateOfEnquiry(e)) ?? 0 }))
+    .sort((a, b) => b.days - a.days);
+
+  const tours = tourField ? all
+    .filter((e) => { const d = e.data[tourField.key]; return d && d >= today && d <= weekEnd && !stageById(e.stage_id)?.is_lost; })
+    .sort((a, b) => a.data[tourField.key].localeCompare(b.data[tourField.key])) : [];
+
+  const followUp = toured ? all
+    .filter((e) => e.stage_id === toured.id)
+    .map((e) => ({ e, days: daysAgo((tourField && e.data[tourField.key]) || e.updated_at?.slice(0, 10)) }))
+    .filter((x) => x.days !== null && x.days > 7)
+    .sort((a, b) => b.days - a.days) : [];
+
+  const booked = all
+    .filter((e) => stageById(e.stage_id)?.is_won)
+    .map((e) => ({ e, days: daysAgo(e.data.booking_confirmed || e.updated_at?.slice(0, 10)) }))
+    .filter((x) => x.days !== null && x.days <= 14)
+    .sort((a, b) => a.days - b.days);
+
+  return { needsReply, tours, followUp, booked, tourField };
+}
+
+function renderToday() {
+  const results = h('div', { class: 'results today-grid' });
+  redrawResults = () => {
+    const { needsReply, tours, followUp, booked, tourField } = todayLists();
+    visibleIds = () => new Set([...needsReply.map((x) => x.e.id), ...tours.map((e) => e.id), ...followUp.map((x) => x.e.id), ...booked.map((x) => x.e.id)]);
+    if (!state.enquiries.length) {
+      return swapResults(results, [h('div', { class: 'card empty-state' },
+        h('h3', {}, 'No enquiries yet'),
+        h('p', {}, 'When a couple gets in touch, add them here. This page then shows who needs a reply, tours coming up and who to follow up.'),
+        h('button', { class: 'primary big', onclick: () => openEnquiry(null) }, '+ Add your first enquiry'))]);
+    }
+    const open = (e) => h('button', { onclick: () => openEnquiry(e), 'data-fk': `open-${e.id}` }, 'Open');
+    swapResults(results, [
+      todayCard('reply', 'Needs a reply', 'New enquiries nobody has answered yet. Oldest first.', needsReply, ({ e, days }) => [
+        days > 0 ? `Waiting ${plural(days, 'day')}` : 'Came in today',
+        respondedStage()
+          ? h('button', { class: 'primary', 'data-fk': `reply-${e.id}`, onclick: () => advanceStage(e, respondedStage()) }, '✓ Mark as replied')
+          : open(e),
+      ], 'Nobody is waiting for a reply.', (x) => x.e, (x) => x.days > 2),
+      todayCard('tours', 'Tours this week', tourField ? `Couples coming to see the venue in the next 7 days.` : 'Add a “Tour date” field to see tours here.', tours, (e) => [
+        shortDay(e.data[tourField.key]) + (e.data[tourField.key] === todayIso() ? ' (today)' : ''),
+        open(e),
+      ], 'No tours in the next 7 days.', (e) => e),
+      todayCard('follow', 'Follow up', 'They toured more than a week ago but haven’t booked. A friendly check-in can help.', followUp, ({ e, days }) => [
+        `Toured ${plural(days, 'day')} ago`,
+        open(e),
+      ], 'Nobody to follow up right now.', (x) => x.e),
+      todayCard('booked', 'Recently booked 🎉', 'Weddings booked in the last two weeks.', booked, ({ e, days }) => [
+        days === 0 ? 'Booked today' : `Booked ${plural(days, 'day')} ago`,
+        open(e),
+      ], 'No new bookings in the last two weeks.', (x) => x.e),
+    ]);
+  };
+  redrawResults();
+  return h('div', {},
+    pageHead(greeting(), 'Here’s what needs doing. Start with the first card.',
+      h('button', { class: 'primary big desktop-only', onclick: () => openEnquiry(null) }, '+ Add enquiry')),
+    draftBanner(), results);
+}
+
+function greeting() {
+  const hr = new Date().getHours();
+  const first = state.config.me.name.split(/\s+/)[0];
+  return `${hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening'}, ${first}`;
+}
+
+function todayCard(key, title, question, items, row, emptyText, enquiryOf, isUrgent = () => false) {
+  const limit = expandedCards.get(key) || 5;
+  return h('section', { class: `card today-card today-${key}`, 'aria-labelledby': `today-${key}` },
+    h('div', { class: 'today-head' },
+      h('h3', { id: `today-${key}` }, title),
+      h('span', { class: 'count' + (items.length ? '' : ' zero') }, items.length)),
+    h('p', { class: 'tip' }, question),
+    items.length ? h('ul', { class: 'today-list' }, items.slice(0, limit).map((item) => {
+      const e = enquiryOf(item);
+      const [sub, button] = row(item);
+      return h('li', {},
+        h('div', { class: 'grow' },
+          h('button', { class: 'link-btn', onclick: () => openEnquiry(e) }, titleOf(e)),
+          h('div', { class: isUrgent(item) ? 'sub urgent' : 'sub' }, sub)),
+        button);
+    })) : h('p', { class: 'all-done' }, '✓ ', emptyText),
+    items.length > limit ? h('button', { class: 'show-more', onclick: () => { expandedCards.set(key, limit + 20); redrawResults(); } },
+      `Show ${Math.min(20, items.length - limit)} more (${items.length - limit} not shown)`) : null);
 }
 
 const initials = (name) => String(name).split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
@@ -413,7 +659,6 @@ async function signOutEverywhere() {
 // so everyone using the system at once sees each other's changes.
 
 const SYNC_INTERVAL_MS = 15000;
-let lastSync = null;
 let syncing = false;
 let syncAgain = false;
 let needsRender = false;
@@ -425,30 +670,34 @@ function mergeEnquiries(serverList) {
   const me = state.config.me;
   const local = new Map(state.enquiries.filter((e) => e.id != null).map((e) => [e.id, e]));
   const serverIds = new Set(serverList.map((e) => e.id));
-  let changed = 0, byOthers = 0;
+  let changed = 0;
+  const byOthers = [];
   const next = serverList.map((s) => {
     const mine = local.get(s.id);
     const differs = !mine || mine.updated_at !== s.updated_at || mine.stage_id !== s.stage_id ||
       mine.assigned_to !== s.assigned_to || JSON.stringify(mine.data) !== JSON.stringify(s.data);
     if (!differs) return mine;
     changed++;
-    if (s.updated_by_name !== me.name) byOthers++;
+    if (s.updated_by_name !== me.name) byOthers.push(s.id);
     if (!mine) return s;
     Object.assign(mine, s); // update in place so an open form keeps pointing at the same enquiry
     return mine;
   });
-  const removed = [...local.keys()].filter((id) => !serverIds.has(id)).length;
+  const removed = [...local.keys()].filter((id) => !serverIds.has(id));
   // Enquiries still being created (no id yet) stay at the top until their save finishes.
   state.enquiries = [...state.enquiries.filter((e) => e.id == null), ...next];
-  return { changed: changed + removed, byOthers: byOthers + removed };
+  return { changed: changed + removed.length, byOthers: [...byOthers, ...removed] };
 }
+
+// Which enquiries are on screen right now, so "updates from others" only shows when it matters.
+let visibleIds = () => new Set();
+let openEnquiryId = null;
 
 async function syncFromServer({ explicit = false } = {}) {
   if (!state.config) return;
   // Never overwrite changes that are still on their way to the database; sync once they land.
   if (syncing || pendingSaves) { syncAgain = true; return; }
   syncing = true;
-  updateSyncStatus();
   try {
     const [config, list] = await Promise.all([api('config'), api('enquiries')]);
     if (pendingSaves) { syncAgain = true; return; }
@@ -457,9 +706,11 @@ async function syncFromServer({ explicit = false } = {}) {
       state.config = config;
       document.title = config.appName;
     }
+    const onScreen = visibleIds();
+    if (openEnquiryId) onScreen.add(openEnquiryId);
     const { changed, byOthers } = mergeEnquiries(list.enquiries);
-    lastSync = new Date();
-    if (byOthers && !explicit) toast(`${byOthers} update${byOthers === 1 ? '' : 's'} from others`);
+    const relevant = byOthers.filter((id) => onScreen.has(id)).length;
+    if (relevant && !explicit) toast(`${relevant} update${relevant === 1 ? '' : 's'} from others`);
     // Admin forms are only redrawn when you click into them, so background refreshes never wipe typing.
     const canRedraw = explicit || state.view !== 'admin';
     if ((changed || configChanged || needsRender) && canRedraw) {
@@ -471,7 +722,6 @@ async function syncFromServer({ explicit = false } = {}) {
     // Offline or signed out: api() already handles sign-out; just try again next time.
   } finally {
     syncing = false;
-    updateSyncStatus();
     if (syncAgain && !pendingSaves) { syncAgain = false; syncFromServer(); }
   }
 }
@@ -488,13 +738,32 @@ const saveQueues = new WeakMap();
 const queuedCount = new WeakMap();
 let pendingSaves = 0;
 
+// Saves that couldn't reach the server. They stay on screen and go again on "Try again"
+// (or by themselves when the internet comes back).
+let failedSaves = [];
+let justSaved = false;
+let savedTimer = null;
+
+// The header only speaks up when it matters: "Saving…", "✓ Saved", or a red "Not saved".
 function updateSyncStatus() {
-  const el = document.getElementById('sync-status');
+  const el = document.getElementById('save-status');
   if (!el) return;
-  const time = lastSync?.toLocaleTimeString('en-AU', { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-  el.textContent = pendingSaves ? 'Saving…' : syncing ? 'Checking for updates…' : lastSync ? `✓ Up to date · ${time}` : '';
-  el.classList.toggle('busy', !!(pendingSaves || syncing));
+  if (failedSaves.length) {
+    el.className = 'save-status failed';
+    el.replaceChildren(h('span', {}, 'Not saved – check your internet'), h('button', { type: 'button', class: 'retry', onclick: retryFailedSaves }, 'Try again'));
+  } else {
+    el.className = 'save-status';
+    el.replaceChildren(pendingSaves ? 'Saving…' : justSaved ? '✓ Saved' : '');
+  }
 }
+
+function retryFailedSaves() {
+  const list = failedSaves;
+  failedSaves = [];
+  updateSyncStatus();
+  for (const { enquiry, task } of list) queueSave(enquiry, task);
+}
+window.addEventListener('online', () => { if (failedSaves.length) retryFailedSaves(); });
 
 let flushOpenForm = null; // saves whatever is typed in an open enquiry form right now
 
@@ -508,17 +777,28 @@ function queueSave(enquiry, task) {
   queuedCount.set(enquiry, (queuedCount.get(enquiry) || 0) + 1);
   pendingSaves++;
   updateSyncStatus();
-  const run = prev.then(task).catch((ex) => {
-    toast(`Couldn't save: ${ex.message}`, true);
+  const run = prev.then(task).then(() => true, (ex) => {
+    if (ex.offline) {
+      // Keep the change on screen and offer "Try again" rather than throwing it away.
+      failedSaves.push({ enquiry, task });
+      return false;
+    }
+    toast(ex.message, true);
     // A new enquiry that failed to save is taken back off the screen; the refresh below restores the rest.
     if (enquiry.id == null) state.enquiries = state.enquiries.filter((e) => e !== enquiry);
     syncAgain = true;
     needsRender = true;
+    return false;
   }).finally(() => {
     queuedCount.set(enquiry, queuedCount.get(enquiry) - 1);
     pendingSaves--;
+    if (!pendingSaves && !failedSaves.length) {
+      justSaved = true;
+      clearTimeout(savedTimer);
+      savedTimer = setTimeout(() => { justSaved = false; updateSyncStatus(); }, 2500);
+    }
     updateSyncStatus();
-    if (!pendingSaves) syncFromServer(); // every save is followed by a fresh read from the database
+    if (!pendingSaves && !failedSaves.length) syncFromServer(); // every save is followed by a fresh read from the database
   });
   saveQueues.set(enquiry, run);
   return run;
@@ -694,11 +974,9 @@ function toolbar(extra) {
   fillStageFilter(stageSel);
   return h('div', { class: 'toolbar' },
     box, stageSel, h('div', { class: 'grow' }), extra,
-    h('button', { onclick: exportCsv }, 'Export CSV'),
-    h('button', { class: 'primary add-enquiry', onclick: () => openEnquiry(null) }, addButtonLabel()));
+    h('button', { class: 'desktop-only', onclick: exportCsv, title: 'Download this list as a spreadsheet file (CSV) for Excel or Google Sheets' }, 'Download for Excel'),
+    h('button', { class: 'primary add-enquiry desktop-only', onclick: () => openEnquiry(null) }, '+ Add enquiry'));
 }
-
-const addButtonLabel = () => (loadDraft() ? '+ Resume draft enquiry' : '+ Add new enquiry');
 
 function fillStageFilter(sel) {
   if (state.stageFilter && !stageById(Number(state.stageFilter))) state.stageFilter = '';
@@ -715,8 +993,6 @@ function updateToolbar() {
     const have = [...sel.options].map((o) => (o.value ? `${o.value}:${o.textContent}` : '')).join('|');
     if (wanted !== have) fillStageFilter(sel);
   }
-  const add = $app.querySelector('.add-enquiry');
-  if (add) add.textContent = addButtonLabel();
 }
 
 // Replace a results area while keeping keyboard focus on the same control, if it's redrawn.
@@ -728,7 +1004,9 @@ function swapResults(container, nodes) {
 
 function noMatches() {
   if (!state.enquiries.length) {
-    return h('div', { class: 'empty' }, 'No enquiries yet. Click “Add new enquiry” to log the first one.');
+    return h('div', { class: 'empty' },
+      h('p', {}, 'No enquiries yet. When a couple gets in touch, add them here.'),
+      h('button', { class: 'primary big', onclick: () => openEnquiry(null) }, '+ Add your first enquiry'));
   }
   if (state.search.trim()) {
     return h('div', { class: 'empty' },
@@ -755,16 +1033,35 @@ function sortRows(rows, fields, tickFields) {
   });
 }
 
+const phoneQuery = matchMedia('(max-width: 760px)');
+phoneQuery.addEventListener('change', () => redrawResults?.());
+
+// Opens a row or card with Enter or Space, like a button.
+const openOnKey = (enquiry) => (ev) => {
+  if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === ev.currentTarget) { ev.preventDefault(); openEnquiry(enquiry); }
+};
+
+const LIST_PAGE = 100;
+let listLimit = LIST_PAGE;
+
 function renderList() {
   const count = h('span', { class: 'muted result-count', 'aria-live': 'polite' });
-  const results = h('div', { class: 'card table-wrap results' });
+  const results = h('div', { class: 'results' });
+  listLimit = LIST_PAGE;
 
   redrawResults = () => {
     const fields = activeFields().filter((f) => f.show_in_list);
     const tickFields = activeFields().filter((f) => f.type === 'checkbox');
-    const rows = sortRows(filteredEnquiries(), fields, tickFields);
-    count.textContent = `${rows.length} of ${state.enquiries.length}`;
-    if (!rows.length) return swapResults(results, [noMatches()]);
+    const all = sortRows(filteredEnquiries(), fields, tickFields);
+    // Draw the first 100 and add more on request, so big lists stay quick on phones and iPads.
+    const rows = all.slice(0, listLimit);
+    visibleIds = () => new Set(rows.map((e) => e.id));
+    count.textContent = all.length === state.enquiries.length ? `${all.length} enquiries` : `Showing ${all.length} of ${state.enquiries.length}`;
+    const more = all.length > rows.length
+      ? h('button', { class: 'show-more big', onclick: () => { listLimit += LIST_PAGE * 4; redrawResults(); } }, `Show more (${all.length - rows.length} not shown)`)
+      : null;
+    if (!all.length) return swapResults(results, [h('div', { class: 'card' }, noMatches())]);
+    if (phoneQuery.matches) return swapResults(results, [h('div', { class: 'card-list' }, rows.map(enquiryCard)), more]);
 
     const sortHead = (label, k, cls = '') => h('th', {
       class: cls,
@@ -772,25 +1069,47 @@ function renderList() {
     }, label, state.sort.key === k ? (state.sort.dir === 1 ? ' ▲' : ' ▼') : '');
 
     const tickCols = tickFields.filter((f) => !f.show_in_list);
-    swapResults(results, [h('table', {},
+    swapResults(results, [h('div', { class: 'card table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {},
         sortHead('Stage', '_stage'),
         fields.map((f) => sortHead(f.label, f.key, f.type === 'checkbox' ? 'center' : '')),
         tickCols.length ? h('th', { class: 'nosort' }, 'Checklist') : null)),
-      h('tbody', {}, rows.map((e) => h('tr', { onclick: () => openEnquiry(e) },
+      h('tbody', {}, rows.map((e) => h('tr', {
+        tabindex: '0', 'data-fk': `row-${e.id}`, 'aria-label': `Open ${titleOf(e)}`,
+        onclick: () => openEnquiry(e), onkeydown: openOnKey(e),
+      },
         h('td', { onclick: (ev) => ev.stopPropagation() }, stageSelect(e)),
         fields.map((f) => f.type === 'checkbox' ? tickCell(e, f) : h('td', {}, displayValue(f, e.data))),
-        tickCols.length ? h('td', { onclick: (ev) => ev.stopPropagation() }, h('div', { class: 'ticks' }, tickCols.map((f) => tickChip(e, f)))) : null))))]);
+        tickCols.length ? h('td', { onclick: (ev) => ev.stopPropagation() }, h('div', { class: 'ticks' }, tickCols.map((f) => tickChip(e, f)))) : null))))), more]);
   };
   redrawResults();
-  return h('div', {}, toolbar(count), results);
+  return h('div', {},
+    pageHead('Enquiries', 'Every enquiry. Click or tap one to see it or change it. Use the search box to find someone.'),
+    draftBanner(),
+    h('div', { class: 'sticky-tools' }, toolbar(count)),
+    results);
+}
+
+// Phones: each enquiry is a card instead of a wide table row.
+function enquiryCard(e) {
+  const stage = stageById(e.stage_id);
+  const lines = activeFields().filter((f) => f.show_in_list && f.type !== 'checkbox' && f.type !== 'duration').slice(1, 4)
+    .map((f) => [f.label, displayValue(f, e.data)]).filter(([, v]) => v !== '');
+  return h('article', {
+    class: 'enquiry-card', tabindex: '0', 'data-fk': `card-${e.id}`, 'aria-label': `Open ${titleOf(e)}`,
+    style: stage ? { borderLeftColor: stage.color } : {},
+    onclick: () => openEnquiry(e), onkeydown: openOnKey(e),
+  },
+    h('div', { class: 'card-top' }, h('strong', { class: 'title' }, titleOf(e)), stagePill(stage)),
+    lines.length ? h('dl', {}, lines.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])) : null,
+    h('div', { class: 'card-actions' }, moveButton(e, (id) => quickUpdate(e, { stage_id: id }))));
 }
 
 function stageSelect(enquiry) {
   const stage = stageById(enquiry.stage_id);
   return h('select', {
     class: 'stage-select', 'data-fk': `stage-${enquiry.id}`, 'aria-label': `Stage for ${titleOf(enquiry)}`,
-    style: stage ? { color: stage.color, borderColor: stage.color + '88', background: stage.color + '14' } : {},
+    style: stage ? { borderLeftColor: stage.color, background: stage.color + '14' } : {},
     onchange: (e) => quickUpdate(enquiry, { stage_id: Number(e.target.value) }),
   }, state.config.stages.map((s) => h('option', { value: s.id, selected: s.id === enquiry.stage_id }, s.name)));
 }
@@ -816,12 +1135,35 @@ function tickChip(enquiry, field) {
   }, (on ? '✓ ' : '') + field.label);
 }
 
-function quickUpdate(enquiry, body) {
+// Change an enquiry from a list, board or Today card. Every change gets an Undo button, because
+// a stage dropdown or tick box is easy to hit by mistake.
+function quickUpdate(enquiry, body, { message, undoable = true } = {}) {
+  const inverse = {};
+  if ('stage_id' in body) inverse.stage_id = enquiry.stage_id;
+  if ('assigned_to' in body) inverse.assigned_to = enquiry.assigned_to;
+  if (body.data) inverse.data = Object.fromEntries(Object.keys(body.data).map((k) => [k, enquiry.data[k] ?? null]));
   applyLocal(enquiry, body);
   refresh();
   queueSave(enquiry, async () => {
     const { enquiry: saved } = await api(`enquiries/${enquiry.id}`, { method: 'PATCH', body });
     settle(enquiry, saved);
+  });
+  if (!undoable) return;
+  const name = titleOf(enquiry);
+  if (!message) {
+    if ('stage_id' in body) message = `“${name}” moved to ${stageById(body.stage_id)?.name}`;
+    else if (body.data) {
+      const [key, value] = Object.entries(body.data)[0];
+      const label = fieldByKey(key)?.label || key;
+      message = value === true ? `Ticked “${label}” for ${name}` : value === false ? `Unticked “${label}” for ${name}` : `Saved ${name}`;
+    }
+  }
+  const undo = () => { quickUpdate(enquiry, inverse, { undoable: false }); toast('Change undone'); };
+  // Ticking "Initial response sent" (and similar) offers the matching stage.
+  const suggest = body.data && !('stage_id' in body) ? suggestedStage(enquiry, Object.keys(body.data)) : null;
+  toast(message, false, {
+    undo,
+    actions: suggest ? [[`Move to ${suggest.name}`, () => advanceStage(enquiry, suggest)]] : [],
   });
 }
 
@@ -871,7 +1213,8 @@ function renderBoard() {
 
   redrawResults = () => {
     const rows = filteredEnquiries();
-    count.textContent = `${rows.length} of ${state.enquiries.length}`;
+    visibleIds = () => new Set(rows.map((e) => e.id));
+    count.textContent = rows.length === state.enquiries.length ? `${rows.length} enquiries` : `Showing ${rows.length} of ${state.enquiries.length}`;
     if (!rows.length) return swapResults(results, [h('div', { class: 'card' }, noMatches())]);
     const listFields = activeFields().filter((f) => f.show_in_list && f.type !== 'checkbox').slice(1, 4);
     const ticks = activeFields().filter((f) => f.type === 'checkbox');
@@ -880,7 +1223,8 @@ function renderBoard() {
       const items = rows.filter((e) => e.stage_id === stage.id);
       const body = h('div', { class: 'column-body' }, items.map((e) =>
         h('div', {
-          class: 'board-card', draggable: 'true',
+          class: 'board-card', draggable: 'true', tabindex: '0', 'data-fk': `bcard-${e.id}`, 'aria-label': `Open ${titleOf(e)}`,
+          onkeydown: openOnKey(e),
           ondragstart: (ev) => { dragging = e; ev.dataTransfer.setData('text/plain', ''); },
           ondragend: () => { dragging = null; if (needsRender) refresh(); },
           onclick: () => openEnquiry(e),
@@ -893,7 +1237,7 @@ function renderBoard() {
           ticks.length ? h('div', { class: 'ticks' }, ticks.map((f) => tickChip(e, f))) : null,
           h('div', { class: 'card-actions' }, moveButton(e, (id) => quickUpdate(e, { stage_id: id }))))));
       const col = h('div', { class: 'column' },
-        h('div', { class: 'column-head' }, h('span', { class: 'dot pill', style: { background: stage.color, width: '10px', height: '10px', padding: 0 } }), stage.name, h('span', { class: 'count' }, items.length)),
+        h('div', { class: 'column-head' }, h('span', { class: 'dot', style: { background: stage.color } }), stage.name, h('span', { class: 'count' }, items.length)),
         body);
       col.addEventListener('dragover', (ev) => { ev.preventDefault(); col.classList.add('drag-over'); });
       col.addEventListener('dragleave', () => col.classList.remove('drag-over'));
@@ -915,7 +1259,11 @@ function renderBoard() {
     results.querySelector('.board').scrollLeft = scroll;
   };
   redrawResults();
-  return h('div', {}, toolbar(count), h('p', { class: 'muted small board-hint' }, 'Use “Move to ▾” on a card to change its stage. With a mouse, you can also drag cards between columns.'), results);
+  return h('div', {},
+    pageHead('Board', 'Each column is a step, from first enquiry to booked. Use “Move to ▾” on a card to move it along. With a mouse, you can also drag cards.'),
+    draftBanner(),
+    h('div', { class: 'sticky-tools' }, toolbar(count)),
+    results);
 }
 
 // ---------------------------------------------------------------------------
@@ -978,7 +1326,14 @@ function renderSummary() {
     return [new Date(y, mo - 1, 1).toLocaleDateString('en-AU', { month: 'short', year: 'numeric' }), byMonth[m]];
   })));
 
-  return h('div', {}, h('div', { class: 'stats' }, tiles), funnelPanel(all, stages), h('div', { class: 'summary-grid' }, panels));
+  if (!all.length) {
+    return h('div', {}, pageHead('Summary', 'How enquiries are going: totals, bookings and where couples drop out.'),
+      h('div', { class: 'card empty-state' }, h('p', {}, 'Numbers appear here once you’ve added some enquiries.'),
+        h('button', { class: 'primary big', onclick: () => openEnquiry(null) }, '+ Add an enquiry')));
+  }
+  return h('div', {},
+    pageHead('Summary', 'How enquiries are going: totals, bookings and where couples drop out. Worked out from everything in the list.'),
+    h('div', { class: 'stats' }, tiles), funnelPanel(all, stages), h('div', { class: 'summary-grid' }, panels));
 }
 
 // How far enquiries get through the workflow, and where the lost ones dropped out.
@@ -1028,6 +1383,7 @@ function closeModal(force = false) {
   if (!force && modalGuard && modalGuard() === false) return;
   modalGuard = null;
   flushOpenForm = null;
+  openEnquiryId = null;
   overlay.remove();
   document.removeEventListener('keydown', escClose);
   syncFromServer(); // closing a form always pulls the latest from the database
@@ -1057,17 +1413,19 @@ function choiceDialog(title, text, choices) {
   });
 }
 
-function modal(title, body, footer, { narrow = false, headExtra, guard = null } = {}) {
+function modal(title, body, footer, { narrow = false, headExtra, guard = null, focusFirst = true } = {}) {
   closeModal(true);
   const overlay = h('div', { class: 'overlay', onmousedown: (e) => { if (e.target === overlay) closeModal(); } },
-    h('div', { class: 'modal' + (narrow ? ' narrow' : ''), role: 'dialog', 'aria-modal': 'true' },
-      h('div', { class: 'modal-head' }, h('h2', {}, title), headExtra, h('button', { class: 'ghost icon', onclick: () => closeModal(), 'aria-label': 'Close' }, '✕')),
+    h('div', { class: 'modal' + (narrow ? ' narrow' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'modal-title', tabindex: '-1' },
+      h('div', { class: 'modal-head' }, h('h2', { id: 'modal-title' }, title), headExtra, h('button', { class: 'ghost icon close', onclick: () => closeModal(), 'aria-label': 'Close' }, '✕')),
       h('div', { class: 'modal-body' }, body),
       footer ? h('div', { class: 'modal-foot' }, footer) : null));
   document.body.append(overlay);
   document.addEventListener('keydown', escClose);
   modalGuard = guard;
-  overlay.querySelector('input, select, textarea')?.focus();
+  // Don't jump straight into a box on an existing enquiry: on phones that pops up the keyboard.
+  if (focusFirst) overlay.querySelector('input:not([type=hidden]), select, textarea')?.focus();
+  else overlay.querySelector('.modal').focus();
   return overlay;
 }
 
@@ -1087,13 +1445,13 @@ function fieldInput(field, value, data) {
     case 'select': {
       const opts = [...field.options];
       if (value && !opts.includes(value)) opts.push(value);
-      return h('select', { name }, h('option', { value: '' }, '— Select —'),
+      return h('select', { name }, h('option', { value: '' }, 'Choose…'),
         opts.map((o) => h('option', { value: o, selected: o === value }, o)));
     }
     case 'checkbox':
       return h('span', { class: 'check-box' }, h('input', { name, type: 'checkbox', checked: !!value }), 'Yes');
     case 'duration':
-      return h('div', { class: 'computed', 'data-duration': field.key }, fmtDuration(durationValue(field, data)) || 'Calculated automatically');
+      return h('div', { class: 'computed', 'data-duration': field.key }, fmtDuration(durationValue(field, data)) || 'Worked out automatically');
     default:
       return h('input', { name, type: 'text', value: value ?? '' });
   }
@@ -1126,68 +1484,147 @@ function diffBody(before, after) {
   return Object.keys(diff).length ? diff : null;
 }
 
+const isBlank = (v) => v === undefined || v === null || v === '' || v === false;
+const digitsOf = (v) => String(v ?? '').replace(/\D/g, '');
+
+// Someone already in the list with this email or phone number?
+function findDuplicate(data) {
+  const emailKeys = activeFields().filter((f) => f.type === 'email').map((f) => f.key);
+  const phoneKeys = activeFields().filter((f) => f.type === 'phone').map((f) => f.key);
+  const emails = emailKeys.map((k) => fold(data[k]).trim()).filter((v) => v.includes('@'));
+  const phones = phoneKeys.map((k) => digitsOf(data[k])).filter((v) => v.length >= 8);
+  if (!emails.length && !phones.length) return null;
+  return state.enquiries.find((e) => e.id != null && (
+    emailKeys.some((k) => emails.includes(fold(e.data[k]).trim())) ||
+    phoneKeys.some((k) => phones.includes(digitsOf(e.data[k])))));
+}
+
 function openEnquiry(enquiry) {
   const isNew = !enquiry;
   const draft = isNew ? loadDraft() : null;
   const firstDate = activeFields().find((f) => f.type === 'date');
-  const today = new Date().toLocaleDateString('en-CA');
+  const today = todayIso();
   let data;
   if (enquiry) data = { ...enquiry.data };
   else if (draft) data = { ...draft.body.data };
   else data = firstDate ? { [firstDate.key]: today } : {}; // pre-fill "Date of enquiry" with today
-  const stageId = enquiry ? enquiry.stage_id : draft?.body.stage_id ?? state.config.stages[0]?.id;
+  const stageId = enquiry ? enquiry.stage_id : draft?.body.stage_id ?? firstStage()?.id;
   const assignedTo = enquiry ? enquiry.assigned_to : draft?.body.assigned_to ?? null;
+  openEnquiryId = enquiry?.id ?? null;
 
+  // Essentials first; everything else under "Show more details".
+  const shown = (f) => f.essential || f.required;
+  const essentials = activeFields().filter(shown);
+  const extras = activeFields().filter((f) => !shown(f));
+  const fieldEl = (f) => h('label', { class: 'field' + (f.type === 'textarea' ? ' wide' : '') + (f.type === 'checkbox' ? ' tick-field' : '') },
+    h('span', {}, f.label, f.required ? h('span', { class: 'req', 'aria-label': '(required)' }, ' *') : null),
+    fieldInput(f, data[f.key], data));
   const sections = [];
-  for (const f of activeFields()) {
-    let sec = sections.find((s) => s.name === f.section);
+  for (const f of extras) {
+    let sec = sections.find((x) => x.name === f.section);
     if (!sec) sections.push((sec = { name: f.section, fields: [] }));
     sec.fields.push(f);
   }
+  const filledExtras = extras.filter((f) => f.type !== 'duration' && !isBlank(data[f.key])).length;
+  // New enquiries start at the first stage; the choice is under "Show more details" for older ones being typed in.
+  const stageInput = isNew
+    ? h('select', { name: 'stage_id' }, state.config.stages.map((st) => h('option', { value: st.id, selected: st.id === stageId }, st.name)))
+    : h('input', { type: 'hidden', name: 'stage_id', value: stageId ?? '' });
+  const assignSelect = h('select', { name: 'assigned_to' }, h('option', { value: '' }, 'Nobody yet'),
+    state.config.users.filter((u) => u.active || u.id === assignedTo).map((u) =>
+      h('option', { value: u.id, selected: assignedTo === u.id }, u.name)));
 
-  const err = h('div', { class: 'error hidden' });
+  const err = h('div', { class: 'error hidden', role: 'alert' });
   const showErr = (msg) => { err.textContent = msg; err.classList.remove('hidden'); };
   const hideErr = () => err.classList.add('hidden');
-  const form = h('form', { style: { display: 'flex', flexDirection: 'column', gap: '20px' } },
-    h('div', { class: 'form-grid' },
-      h('label', { class: 'field' }, 'Stage',
-        h('select', { name: 'stage_id' }, state.config.stages.map((s) =>
-          h('option', { value: s.id, selected: s.id === stageId }, s.name)))),
-      h('label', { class: 'field' }, 'Assigned to',
-        h('select', { name: 'assigned_to' }, h('option', { value: '' }, '— Nobody —'),
-          state.config.users.filter((u) => u.active || u.id === assignedTo).map((u) =>
-            h('option', { value: u.id, selected: assignedTo === u.id }, u.name))))),
-    sections.map((sec) => h('div', { class: 'form-section' },
-      h('h3', {}, sec.name),
-      h('div', { class: 'form-grid' }, sec.fields.map((f) =>
-        h('label', { class: 'field' + (f.type === 'textarea' ? ' wide' : '') },
-          h('span', {}, f.label, f.required ? h('span', { class: 'req' }, ' *') : null),
-          fieldInput(f, data[f.key], data)))))),
+  const dupBox = h('div', { class: 'notice hidden', role: 'status' });
+  const suggestBar = h('div', { class: 'notice suggest hidden', role: 'status' });
+  const form = h('form', { class: 'enquiry-form', novalidate: true },
+    isNew ? null : stageInput,
+    h('div', { class: 'form-grid' }, essentials.map(fieldEl)),
+    dupBox,
+    suggestBar,
+    h('details', { class: 'more-details' },
+      h('summary', {}, 'Show more details', filledExtras ? h('span', { class: 'muted' }, ` (${filledExtras} filled in)`) : null),
+      h('div', { class: 'form-grid' },
+        isNew ? h('label', { class: 'field' }, 'Stage', stageInput, h('span', { class: 'hint' }, 'Only change this if you’re adding an older enquiry.')) : null,
+        h('label', { class: 'field' }, 'Looked after by', assignSelect,
+          h('span', { class: 'hint' }, 'The staff member following up this couple.'))),
+      sections.map((sec) => h('div', { class: 'form-section' },
+        h('h3', {}, sec.name),
+        h('div', { class: 'form-grid' }, sec.fields.map(fieldEl))))),
     err);
+
+  const setControl = (key, value) => {
+    const el = form.elements[`f_${key}`];
+    if (!el) return;
+    if (el.type === 'checkbox') el.checked = !!value;
+    else el.value = value ?? '';
+  };
+  const restore = (body) => {
+    for (const [k, v] of Object.entries(body.data)) setControl(k, v);
+    stageInput.value = body.stage_id ?? '';
+    assignSelect.value = body.assigned_to ?? '';
+    drawBanner();
+    form.dispatchEvent(new Event('change'));
+  };
+
+  // ---- The coloured stage banner with the one obvious next step.
+  const banner = h('div', { class: 'stage-banner' });
+  const goTo = (target, { quiet = false } = {}) => {
+    const before = readForm(form);
+    stageInput.value = target.id;
+    for (const [k, v] of Object.entries(stageSideEffects({ data: before.data }, target))) setControl(k, v);
+    suggestBar.classList.add('hidden');
+    drawBanner();
+    form.dispatchEvent(new Event('change'));
+    if (!quiet && !isNew) toast(`Moved to ${target.name}`, false, { undo: () => { restore(before); toast('Change undone'); } });
+  };
+  function drawBanner() {
+    const st = stageById(Number(stageInput.value));
+    const next = st ? nextStage(st.id) : null;
+    banner.style.setProperty('--stage', st?.color || '#8a9a8b');
+    banner.replaceChildren(
+      h('div', { class: 'stage-now' },
+        h('span', { class: 'label' }, 'Stage'),
+        h('strong', {}, st ? st.name + (st.is_won ? ' 🎉' : '') : 'No stage')),
+      h('div', { class: 'stage-actions' },
+        !isNew && next ? h('button', { type: 'button', class: 'primary big next-step', onclick: () => goTo(next) },
+          nextStepLabel(next), h('span', { class: 'to' }, ` → ${next.name}`)) : null,
+        moveButton(enquiry, (id) => goTo(stageById(id)), () => Number(stageInput.value))));
+  }
+  drawBanner();
+
+  // ---- Ticking "Initial response sent" (and similar) suggests the matching stage.
+  const SUGGEST_KEYS = ['responded', 'date_of_response', 'tour_date', 'tour_confirmed', 'booking_confirmed', 'deposit_paid'];
+  form.addEventListener('change', (e) => {
+    const key = e.target?.name?.startsWith('f_') ? e.target.name.slice(2) : null;
+    if (!key || !SUGGEST_KEYS.includes(key) || isNew) return;
+    const target = suggestedStage({ stage_id: Number(stageInput.value), data: readForm(form).data }, [key]);
+    if (!target) return suggestBar.classList.add('hidden');
+    suggestBar.replaceChildren(
+      h('span', {}, `“${fieldByKey(key)?.label}” is filled in. Move this enquiry to ${target.name}?`),
+      h('span', { class: 'actions' },
+        h('button', { type: 'button', class: 'primary', onclick: () => goTo(target) }, `Yes, move to ${target.name}`),
+        h('button', { type: 'button', onclick: () => suggestBar.classList.add('hidden') }, 'No thanks')));
+    suggestBar.classList.remove('hidden');
+  });
 
   // Keep calculated durations live as dates change.
   const refreshDurations = () => {
     const current = readForm(form).data;
     for (const el of form.querySelectorAll('[data-duration]')) {
       const f = activeFields().find((x) => x.key === el.dataset.duration);
-      el.textContent = fmtDuration(durationValue(f, current)) || 'Calculated automatically';
+      el.textContent = fmtDuration(durationValue(f, current)) || 'Worked out automatically';
     }
   };
-  // Stage pill and "Move to ▾" in the form header; picking a stage works like choosing it in the form.
-  const stageEl = form.elements.stage_id;
-  const pillBox = h('span', {}, stagePill(stageById(Number(stageEl.value))));
-  stageEl.addEventListener('change', () => pillBox.replaceChildren(stagePill(stageById(Number(stageEl.value)))));
-  const headStage = () => [pillBox, moveButton(enquiry, (id) => {
-    stageEl.value = String(id);
-    stageEl.dispatchEvent(new Event('change', { bubbles: true }));
-  }, () => Number(stageEl.value))];
-  const status = h('span', { class: 'save-state muted small' });
+  const status = h('span', { class: 'save-state muted' });
   let timer = null;
 
   if (!isNew) {
     // ---- Existing enquiry: every change saves by itself (as you type, and the moment you click away).
     let lastSaved = readForm(form);
-    status.textContent = '✓ All changes saved';
+    status.textContent = '✓ Saved';
     const autosave = () => {
       clearTimeout(timer);
       timer = null;
@@ -1196,7 +1633,7 @@ function openEnquiry(enquiry) {
       if (!diff) return true;
       const missing = requiredMissing(current);
       if (missing) {
-        showErr(`"${missing.label}" is required, so this change isn't saved yet.`);
+        showErr(`Please fill in “${missing.label}”. Your other changes will save once it’s filled in.`);
         status.textContent = 'Not saved yet';
         return false;
       }
@@ -1207,14 +1644,15 @@ function openEnquiry(enquiry) {
       queueSave(enquiry, async () => {
         const { enquiry: saved } = await api(`enquiries/${enquiry.id}`, { method: 'PATCH', body: diff });
         settle(enquiry, saved);
-      }).then(() => { if (!timer && status.textContent === 'Saving…') status.textContent = '✓ All changes saved'; });
+      }).then((ok) => {
+        if (!timer && status.textContent === 'Saving…') status.textContent = ok ? '✓ Saved' : 'Not saved yet';
+      });
       if (!isInteracting()) refresh(); else needsRender = true;
       return true;
     };
     flushOpenForm = autosave;
     form.addEventListener('input', () => {
       refreshDurations();
-      status.textContent = 'Editing…';
       clearTimeout(timer);
       timer = setTimeout(autosave, 800);
     });
@@ -1223,25 +1661,25 @@ function openEnquiry(enquiry) {
 
     const guard = () => {
       if (autosave()) return true;
-      choiceDialog('Some changes aren\u2019t saved', `${err.textContent} Close without saving them?`, [
-        ['Keep editing', null, 'primary'],
-        ['Close without saving', 'discard', 'danger'],
+      choiceDialog('This change isn’t saved', `${err.textContent}`, [
+        ['Close without saving it', 'discard', 'left'],
+        ['Go back and fill it in', null, 'primary'],
       ]).then((choice) => { if (choice === 'discard') closeModal(true); });
       return false;
     };
     const footer = [
       isAdmin() ? h('button', { class: 'danger left', onclick: () => deleteEnquiry(enquiry) }, 'Delete') : null,
-      h('span', { class: 'muted small left' }, `Added by ${enquiry.created_by_name || 'unknown'} · ${fmtDateTime(enquiry.created_at)}`),
+      h('span', { class: 'muted small left meta' }, `Enquiry #${enquiry.id} · added by ${enquiry.created_by_name || 'someone'} on ${fmtDateTime(enquiry.created_at)}`),
       status,
       h('button', { class: 'primary', onclick: () => closeModal() }, 'Done'),
     ];
-    modal(titleOf(enquiry), [form, activityPanel(enquiry)], footer, { headExtra: headStage(), guard });
+    modal(titleOf(enquiry), [banner, form, activityPanel(enquiry)], footer, { guard, focusFirst: false });
     return;
   }
 
-  // ---- New enquiry: kept as a draft in this browser until it's added, so nothing typed is ever lost.
+  // ---- New enquiry: kept on this device until it's added, so nothing typed is ever lost.
   const blank = (() => {
-    const body = { data: {}, stage_id: state.config.stages[0]?.id ?? null, assigned_to: null };
+    const body = { data: {}, stage_id: firstStage()?.id ?? null, assigned_to: null };
     for (const f of activeFields()) {
       if (f.type === 'duration') continue;
       body.data[f.key] = f.type === 'checkbox' ? false : f === firstDate ? today : '';
@@ -1254,29 +1692,41 @@ function openEnquiry(enquiry) {
     timer = null;
     if (isDirty()) {
       storeDraft(readForm(form));
-      status.textContent = '✓ Draft saved';
+      status.textContent = 'Kept on this device until you add it';
     } else clearDraft();
+  };
+  const checkDuplicate = () => {
+    const dup = findDuplicate(readForm(form).data);
+    dupBox.classList.toggle('hidden', !dup);
+    if (!dup) return;
+    dupBox.replaceChildren(
+      h('span', {}, `${titleOf(dup)} already has an enquiry from ${fmtDate(dateOfEnquiry(dup))}. Open it instead?`),
+      h('span', { class: 'actions' }, h('button', { type: 'button', class: 'primary', onclick: () => {
+        saveDraft();
+        closeModal(true);
+        openEnquiry(dup);
+      } }, 'Open it')));
   };
   flushOpenForm = saveDraft;
   form.addEventListener('input', () => {
     refreshDurations();
     clearTimeout(timer);
-    timer = setTimeout(saveDraft, 400);
+    timer = setTimeout(() => { saveDraft(); checkDuplicate(); }, 400);
   });
-  form.addEventListener('change', saveDraft);
+  form.addEventListener('change', () => { saveDraft(); checkDuplicate(); });
 
   const create = () => {
     hideErr();
     const body = readForm(form);
     const missing = requiredMissing(body);
     if (missing) {
-      showErr(`"${missing.label}" is required.`);
-      err.scrollIntoView({ block: 'nearest' });
+      showErr(`Please fill in “${missing.label}”.`);
+      form.elements[`f_${missing.key}`]?.focus();
       return false;
     }
     // Update the screen straight away; the database save happens in the background.
     const created = {
-      id: null, stage_id: body.stage_id ?? state.config.stages[0]?.id ?? null, assigned_to: body.assigned_to, data: {},
+      id: null, stage_id: body.stage_id ?? firstStage()?.id ?? null, assigned_to: body.assigned_to, data: {},
       stage_history: [], created_by_name: state.config.me.name, created_at: new Date().toISOString().slice(0, 19).replace('T', ' '),
     };
     applyLocal(created, body);
@@ -1284,47 +1734,51 @@ function openEnquiry(enquiry) {
     queueSave(created, async () => {
       const { enquiry: saved } = await api('enquiries', { method: 'POST', body });
       settle(created, saved);
+      if (!isInteracting()) refresh(); else needsRender = true; // it now has a number, so Today can show it
     });
     clearDraft();
-    toast('Enquiry added');
     closeModal(true);
     refresh();
+    toast(`“${titleOf(created)}” added`);
     return true;
   };
   form.addEventListener('submit', (e) => { e.preventDefault(); create(); });
 
+  const notNow = () => {
+    saveDraft();
+    closeModal(true);
+    refresh();
+    if (loadDraft()) toast('Kept on this device. You can finish it later.');
+  };
   const guard = () => {
     if (!isDirty()) { clearDraft(); return true; }
     saveDraft();
-    choiceDialog('Save this enquiry?', 'You\u2019ve started filling this in. What would you like to do?', [
-      ['Keep editing', null, 'ghost left'],
-      ['Discard', 'discard', 'danger'],
-      ['Keep as draft', 'draft'],
+    choiceDialog('Add this enquiry?', 'You’ve started filling this in. If you choose “Not now”, it’s kept on this device so you can finish it later.', [
+      ['Not now', 'later', 'left'],
       ['Add enquiry', 'add', 'primary'],
     ]).then((choice) => {
       if (choice === 'add') create();
-      else if (choice === 'draft') {
-        closeModal(true);
-        refresh();
-        toast('Draft kept. Click “Resume draft enquiry” to carry on.');
-      } else if (choice === 'discard') {
-        clearDraft();
-        closeModal(true);
-        refresh();
-      }
+      else if (choice === 'later') notNow();
     });
     return false;
   };
 
   const restored = draft ? h('div', { class: 'draft-banner' },
-    h('span', {}, `Carrying on from your unsaved draft (${new Date(draft.savedAt).toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}).`),
-    h('button', { type: 'button', class: 'ghost', onclick: () => { clearDraft(); closeModal(true); openEnquiry(null); } }, 'Start a fresh one instead')) : null;
+    h('span', {}, `Carrying on with the enquiry you started ${new Date(draft.savedAt).toLocaleString('en-AU', { weekday: 'short', hour: 'numeric', minute: '2-digit' })}.`),
+    h('button', { type: 'button', onclick: () => {
+      const body = draft.body;
+      clearDraft();
+      closeModal(true);
+      openEnquiry(null);
+      toast('Thrown away. Here’s a fresh form.', false, { undo: () => { storeDraft(body); closeModal(true); openEnquiry(null); } });
+    } }, 'Throw it away and start again')) : null;
   const footer = [
+    h('button', { onclick: notNow }, 'Not now'),
     status,
-    h('button', { onclick: () => closeModal() }, 'Cancel'),
-    h('button', { class: 'primary', onclick: create }, 'Add enquiry'),
+    h('button', { class: 'primary big', onclick: create }, 'Add enquiry'),
   ];
-  modal('New enquiry', [restored, form], footer, { guard, headExtra: headStage() });
+  modal('New enquiry', [restored, form], footer, { guard });
+  if (draft) checkDuplicate();
 }
 
 function readForm(form) {
@@ -1349,7 +1803,7 @@ function activityPanel(enquiry) {
       h('div', { class: 'msg' }, a.message))) : [h('span', { class: 'muted' }, 'No history yet.')]));
   whenSaved(enquiry).then(() => api(`enquiries/${enquiry.id}/activity`)).then((r) => draw(r.activity)).catch(() => {});
 
-  const note = h('textarea', { placeholder: 'Add a note (phone call, follow-up, etc.)…' });
+  const note = h('textarea', { placeholder: 'For example: “Called Sarah, she’ll confirm the date by Friday.”', 'aria-label': 'Note' });
   const addNote = () => {
     const message = note.value.trim();
     if (!message) return;
@@ -1362,22 +1816,27 @@ function activityPanel(enquiry) {
     });
   };
   return h('div', { class: 'form-section' },
-    h('h3', {}, 'Notes & history'),
+    h('h3', {}, 'Notes and changes'),
+    h('p', { class: 'tip' }, 'Add a note about a phone call or a visit. Every change to this enquiry is listed below, with who made it.'),
     h('div', { class: 'note-form' }, note, h('button', { type: 'button', onclick: addNote }, 'Add note')),
     h('div', { style: { height: '12px' } }),
     list);
 }
 
-async function deleteEnquiry(enquiry) {
-  const ok = await confirmDialog(`Delete “${titleOf(enquiry)}”?`,
-    `It moves to Admin settings → Recently deleted, where an admin can bring it back for ${RESTORE_DAYS} days.`,
-    'Delete', { danger: true, noLabel: 'Keep it' });
-  if (!ok) return;
+// No "are you sure?": deleting shows Undo, and admins can restore it from Recently deleted for 30 days.
+function deleteEnquiry(enquiry) {
   state.enquiries = state.enquiries.filter((e) => e !== enquiry);
   closeModal(true);
   refresh();
-  toast('Enquiry deleted');
   queueSave(enquiry, () => api(`enquiries/${enquiry.id}`, { method: 'DELETE', body: {} }));
+  toast(`Deleted “${titleOf(enquiry)}”`, false, {
+    undo: () => {
+      state.enquiries.unshift(enquiry);
+      refresh();
+      queueSave(enquiry, () => api(`admin/deleted/${enquiry.id}/restore`, { method: 'POST', body: {} }));
+      toast(`“${titleOf(enquiry)}” is back`);
+    },
+  });
 }
 
 const RESTORE_DAYS = 30;
@@ -1540,10 +1999,11 @@ function renderAdmin() {
   const panels = { fields: adminFields, stages: adminStages, users: adminUsers, import: adminImport, deleted: adminDeleted, audit: adminAudit, general: adminGeneral };
   const panel = h('div', { class: 'card admin-panel' }, h('span', { class: 'muted' }, 'Loading…'));
   Promise.resolve(panels[state.adminTab]()).then((content) => panel.replaceChildren(...[content].flat(Infinity).filter(Boolean)));
-  return h('div', { class: 'admin-layout' },
-    h('div', { class: 'admin-nav' }, tabs.map(([k, label]) =>
-      h('button', { class: state.adminTab === k ? 'active' : '', onclick: () => { state.adminTab = k; renderApp(); } }, label))),
-    panel);
+  return h('div', {}, pageHead('Admin settings', 'Change the enquiry form, the steps enquiries go through, and who can sign in. Only admins see this.'),
+    h('div', { class: 'admin-layout' },
+    h('nav', { class: 'admin-nav', 'aria-label': 'Admin settings' }, tabs.map(([k, label]) =>
+      h('button', { class: state.adminTab === k ? 'active' : '', 'aria-current': state.adminTab === k ? 'page' : null, onclick: () => { state.adminTab = k; renderApp(); } }, label))),
+    panel));
 }
 
 async function adminAction(fn, message) {
@@ -1582,11 +2042,12 @@ function adminFields() {
   const archived = all.filter((f) => f.archived);
   return [
     h('div', { class: 'head' }, h('h2', {}, 'Form fields'), h('button', { class: 'primary', onclick: () => openFieldModal(null) }, '+ Add field')),
-    h('p', { class: 'muted' }, 'These are the questions on the "Add new enquiry" form. Add tick boxes, dropdowns, dates and more. Removing a field hides it but keeps any answers already saved, so you can restore it later.'),
+    h('p', { class: 'muted' }, 'These are the questions on the enquiry form. “Essential” ones are always shown; the rest are tucked under “Show more details” so the form stays short. Removing a field hides it but keeps any answers already saved, so you can put it back later.'),
     live.map((f, i) => h('div', { class: 'list-row' },
       moveButtons(live, i, 'fields'),
       h('div', { class: 'grow' }, h('strong', {}, f.label), h('div', { class: 'muted small' }, `${TYPE_LABELS[f.type]} · Section: ${f.section}`)),
       f.required ? h('span', { class: 'tag' }, 'Required') : null,
+      f.essential && !f.required ? h('span', { class: 'tag' }, 'Essential') : null,
       f.show_in_list ? h('span', { class: 'tag' }, 'Shown in list') : null,
       h('button', { onclick: () => openFieldModal(f) }, 'Edit'),
       h('button', { class: 'danger', onclick: async () => {
@@ -1603,7 +2064,7 @@ function adminFields() {
 
 function openFieldModal(field) {
   const isNew = !field;
-  const f = field || { label: '', type: 'checkbox', options: [], config: {}, section: 'Progress', required: false, show_in_list: false };
+  const f = field || { label: '', type: 'checkbox', options: [], config: {}, section: 'Progress', required: false, essential: false, show_in_list: false };
   const sections = [...new Set(state.config.fields.map((x) => x.section))];
   const dateFields = activeFields().filter((x) => x.type === 'date');
 
@@ -1634,7 +2095,8 @@ function openFieldModal(field) {
       h('input', { name: 'section', value: f.section, list: 'section-list' }),
       h('datalist', { id: 'section-list' }, sections.map((s) => h('option', { value: s })))),
     h('div', { class: 'field', style: { justifyContent: 'flex-end', gap: '10px' } },
-      h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'required', checked: f.required }), 'Required'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'required', checked: f.required }), 'Required (must be filled in)'),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'essential', checked: f.essential }), 'Essential (always shown; the rest are under “Show more details”)'),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', name: 'show_in_list', checked: f.show_in_list }), 'Show as a column in the list')),
     optionsWrap, durationWrap, h('div', { class: 'wide' }, err));
 
@@ -1651,6 +2113,7 @@ function openFieldModal(field) {
       type: typeSel.value,
       section: form.section.value,
       required: form.required.checked,
+      essential: form.essential.checked,
       show_in_list: form.show_in_list.checked,
       options: options.map((o) => o.trim()).filter(Boolean),
       config: { from: form.from.value, to: form.to.value },

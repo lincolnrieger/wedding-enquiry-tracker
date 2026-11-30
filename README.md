@@ -4,17 +4,27 @@ A web app for logging and following up wedding enquiries. It replaces the "Track
 
 ## What it does
 
+Built for venue staff on computers, iPads and phones: big buttons, plain words, and every mistake can be undone.
+
+- **Today** (the first screen): four cards that each answer "what do I need to do?": **Needs a reply** (new enquiries nobody has answered, oldest first, with how many days they've waited and a **Mark as replied** button), **Tours this week**, **Follow up** (toured over a week ago but not booked) and **Recently booked** 🎉.
+- **One clear next step on each enquiry**: the top of an enquiry shows its stage as a coloured banner with one button for the next step, for example **✓ Mark as replied → Responded**. Moving on fills in the matching ticks and dates (such as "Initial response sent" and "Date of response"). Ticking one of those suggests moving the stage too.
+- **Short form**: a new enquiry shows only the essentials (couple, email, phone, date of enquiry, how they found you, wedding date or season, guest numbers). Everything else is under **Show more details**. Admins choose which fields are essential in **Admin settings → Form fields**. If the email or phone is already in the list, the form says so and offers to open that enquiry instead.
+- **Undo**: changing a stage, ticking a box or deleting shows a message with an **Undo** button for 8 seconds.
+- **Not finished?** Closing a half-filled new enquiry asks **Add enquiry** or **Not now**. "Not now" keeps it on this device, and a banner offers to finish it or throw it away.
+- **Quiet header**: it shows "Saving…" and "✓ Saved", or a red "Not saved – check your internet" with **Try again**. Changes are retried by themselves when the internet comes back. "Updates from others" only appears when someone else changed something you're looking at.
+- **Phones**: enquiries show as cards, the search bar stays at the top, the tabs sit at the bottom, and a floating **+ Add enquiry** button is always in reach.
+
 - **Add new enquiry**: one button opens a form with all the enquiry details. The first date field is pre-filled with today's date.
 - **Search**: type any mix of words in any order. "sarah tom" and "tom sarah" both find "Sarah & Tom". Case, accents and punctuation don't matter. Phone numbers match on digits only (0412345678 finds 0412 345 678). Dates match as 2026-11-01, 1 Nov 2026, 1/11/2026 or 01/11/2026. Search also covers the stage, the assigned staff member and the enquiry number (#12). The search box works with phone and tablet keyboards, and live updates never interrupt typing.
 - **Enquiries list**: filter by stage and sort any column. You can change an enquiry's stage, and tick or untick checklist items, straight from the list. The stage and name columns stay pinned while you scroll sideways.
 - **Auto-save**: changes to an enquiry save by themselves as you type, and straight away when you tick, pick or click out of a box. There's no Save button to forget. If you close a half-filled *new* enquiry, you're asked whether to add it, keep it as a draft or discard it. Drafts are kept in your browser, even through a refresh, until you finish them.
-- **Live updates for everyone**: the app pulls the latest from the database when you switch tabs, close a form, finish saving or come back to the window, and every 15 seconds while it's open. The header shows "✓ Up to date" with the time of the last check (click it to check now). You also get a message when other people have made changes.
+- **Live updates for everyone**: the app pulls the latest from the database when you switch tabs, close a form, finish saving or come back to the window, and every 15 seconds while it's open, without interrupting typing.
 - **Conversion & drop-off** (Summary): how many enquiries reached each stage, what share went on to the next stage, and how many were lost after each one. For example, it shows lost after touring separately from bookings that were later cancelled. It works from every stage an enquiry has been in. This history is recorded from this update onwards, so older enquiries only know their current stage.
 - **Instant saving**: changes appear on screen straight away and save to the database in the background. "Saving…" shows in the header until the save finishes. If a save fails, you get a message and the list reloads from the database.
 - **Board**: enquiries in columns by workflow stage (New enquiry → Responded → Tour booked → Toured → Booked / Lost). Tap **Move to ▾** on a card (or at the top of an enquiry) to change its stage. This works on iPads and phones. With a mouse you can also drag cards between columns.
 - **Notes and history**: every change is logged with who made it and when. You can also add notes, such as a phone call or a follow-up.
 - **Summary**: totals, conversion rate, average days to confirm, breakdowns by stage, by source and by any other dropdown, checklist progress, and enquiries per month.
-- **Export CSV**: download the current list to open in Excel. Cells that start with `=`, `+`, `-` or `@` get a leading `'` so text from web forms can't run as a spreadsheet formula.
+- **Download for Excel**: download the current list to open in Excel. Cells that start with `=`, `+`, `-` or `@` get a leading `'` so text from web forms can't run as a spreadsheet formula.
 - **Accounts**:
   - *Wedding staff* can add, edit and update enquiries.
   - *Admins* can also delete enquiries (they go to **Recently deleted** for 30 days) and use **Admin settings**:

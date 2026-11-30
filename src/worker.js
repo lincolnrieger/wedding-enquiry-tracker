@@ -5,6 +5,7 @@ import initSql from '../migrations/0001_init.sql';
 import invitesSql from '../migrations/0002_invites.sql';
 import stageHistorySql from '../migrations/0003_stage_history.sql';
 import securitySql from '../migrations/0004_security.sql';
+import essentialSql from '../migrations/0005_essential_fields.sql';
 import commonPasswordsText from './common-passwords.txt';
 
 const SESSION_COOKIE = '__Host-wet_session';
@@ -243,10 +244,11 @@ async function applyRetention(db) {
 
 // Each migration runs once: when its table (or table.column) doesn't exist yet.
 const MIGRATIONS = [
-  { table: 'settings', sql: initSql },
-  { table: 'invites', sql: invitesSql },
-  { table: 'enquiries', column: 'stage_history', sql: stageHistorySql },
-  { table: 'audit_log', sql: securitySql },
+  { file: '0001_init.sql', table: 'settings', sql: initSql },
+  { file: '0002_invites.sql', table: 'invites', sql: invitesSql },
+  { file: '0003_stage_history.sql', table: 'enquiries', column: 'stage_history', sql: stageHistorySql },
+  { file: '0004_security.sql', table: 'audit_log', sql: securitySql },
+  { file: '0005_essential_fields.sql', table: 'fields', column: 'essential', sql: essentialSql },
 ];
 
 let schemaReady = null;
@@ -265,12 +267,23 @@ function ensureSchema(db) {
   schemaReady ??= (async () => {
     const { results } = await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
     const tables = new Set(results.map((r) => r.name));
+    // Wrangler's own record of applied migrations. Recording ours here means `wrangler d1 migrations
+    // apply` (used by `npm run deploy`) skips them instead of failing on columns that already exist.
+    await db.prepare(
+      `CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+         applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`
+    ).run();
     for (const m of MIGRATIONS) {
+      let present = false;
       if (m.column) {
-        const cols = await db.prepare('SELECT name FROM pragma_table_info(?)').bind(m.table).all();
-        if (cols.results.some((c) => c.name === m.column)) continue;
-      } else if (tables.has(m.table)) continue;
-      await db.batch(sqlStatements(m.sql).map((sql) => db.prepare(sql)));
+        if (tables.has(m.table)) {
+          const cols = await db.prepare('SELECT name FROM pragma_table_info(?)').bind(m.table).all();
+          present = cols.results.some((c) => c.name === m.column);
+        }
+      } else present = tables.has(m.table);
+      const record = db.prepare('INSERT OR IGNORE INTO d1_migrations (name) VALUES (?)').bind(m.file);
+      if (present) await record.run();
+      else await db.batch([...sqlStatements(m.sql).map((sql) => db.prepare(sql)), record]);
       tables.add(m.table);
     }
   })().catch((err) => {
@@ -292,7 +305,7 @@ async function route(request, env, url) {
   // SameSite cookies, these block cross-site request forgery.
   if (method !== 'GET' && method !== 'HEAD') {
     const ct = request.headers.get('content-type') || '';
-    if (!ct.includes('application/json')) throw new HttpError(415, 'Expected JSON body.');
+    if (!ct.includes('application/json')) throw new HttpError(415, 'Something went wrong sending that. Please reload the page and try again.');
     if (request.headers.get('origin') !== url.origin) throw new HttpError(403, 'This request didn’t come from the app. Please reload the page and try again.');
   }
 
@@ -313,7 +326,7 @@ async function route(request, env, url) {
 
   // Everything else needs a signed-in user
   const user = await currentUser(request, db);
-  if (!user) throw new HttpError(401, 'Please sign in.');
+  if (!user) throw new HttpError(401, 'You’ve been signed out. Please sign in again.');
 
   if (parts[0] === 'me') {
     if (parts.length === 1 && method === 'GET') return json({ user: publicUser(user) });
@@ -404,13 +417,13 @@ async function readJson(request) {
     if (!body || typeof body !== 'object') throw new Error();
     return body;
   } catch {
-    throw new HttpError(400, 'Invalid JSON body.');
+    throw new HttpError(400, 'Something went wrong sending that. Please reload the page and try again.');
   }
 }
 
 function toId(value) {
   const n = Number(value);
-  if (!Number.isInteger(n) || n <= 0) throw new HttpError(404, 'Not found.');
+  if (!Number.isInteger(n) || n <= 0) throw new HttpError(404, 'We couldn’t find that. It may have been deleted. Please reload the page.');
   return n;
 }
 
@@ -420,7 +433,7 @@ function str(value, max = 500) {
 }
 
 function requireAdmin(user) {
-  if (user.role !== 'admin') throw new HttpError(403, 'Only admins can do that.');
+  if (user.role !== 'admin') throw new HttpError(403, 'Only admins can do that. Ask an admin for help.');
 }
 
 function publicUser(u) {
@@ -892,6 +905,7 @@ function rowToField(row) {
     config: parseJson(row.config, {}),
     section: row.section,
     required: !!row.required,
+    essential: !!row.essential,
     show_in_list: !!row.show_in_list,
     position: row.position,
     archived: !!row.archived,
@@ -979,7 +993,7 @@ async function listEnquiries(db) {
 
 async function fetchEnquiry(db, id) {
   const row = await db.prepare(`${ENQUIRY_SELECT} WHERE e.id = ? AND e.deleted_at IS NULL`).bind(id).first();
-  if (!row) throw new HttpError(404, 'Enquiry not found.');
+  if (!row) throw new HttpError(404, 'We couldn’t find that enquiry. Someone may have deleted it.');
   return rowToEnquiry(row);
 }
 
@@ -995,18 +1009,18 @@ function cleanValue(field, value) {
       return value === true || value === 'true' || value === 1;
     case 'number': {
       const n = Number(value);
-      if (!Number.isFinite(n)) throw new HttpError(400, `"${field.label}" must be a number.`);
+      if (!Number.isFinite(n)) throw new HttpError(400, `“${field.label}” needs to be a number, like 120.`);
       return n;
     }
     case 'date': {
       const s = String(value);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new HttpError(400, `"${field.label}" must be a date.`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new HttpError(400, `“${field.label}” needs to be a date.`);
       return s;
     }
     case 'select': {
       const s = str(value, 200);
       if (field.options.length && !field.options.includes(s)) {
-        throw new HttpError(400, `"${s}" is not an option for "${field.label}".`);
+        throw new HttpError(400, `“${s}” isn’t one of the choices for “${field.label}”. Please pick one from the list.`);
       }
       return s;
     }
@@ -1034,7 +1048,7 @@ function mergeData(fields, existing, incoming, partial) {
     else data[field.key] = value;
   }
   for (const field of fields) {
-    if (field.required && isEmpty(data[field.key])) throw new HttpError(400, `"${field.label}" is required.`);
+    if (field.required && isEmpty(data[field.key])) throw new HttpError(400, `Please fill in “${field.label}”.`);
   }
   return data;
 }
@@ -1059,7 +1073,7 @@ async function loadWriteContext(db, enquiryId) {
     users: users.results,
   };
   if (enquiryId) {
-    if (!enquiry.results.length) throw new HttpError(404, 'Enquiry not found.');
+    if (!enquiry.results.length) throw new HttpError(404, 'We couldn’t find that enquiry. Someone may have deleted it.');
     ctx.existing = await rowToEnquiry(enquiry.results[0]);
   }
   return ctx;
@@ -1068,21 +1082,21 @@ async function loadWriteContext(db, enquiryId) {
 function pickStage(ctx, stageId) {
   if (stageId === null || stageId === undefined || stageId === '') return null;
   const stage = ctx.stages.find((s) => s.id === Number(stageId));
-  if (!stage) throw new HttpError(400, 'Unknown stage.');
+  if (!stage) throw new HttpError(400, 'That step no longer exists. Please reload the page and try again.');
   return stage.id;
 }
 
 function pickUser(ctx, userId) {
   if (userId === null || userId === undefined || userId === '') return null;
   const user = ctx.users.find((u) => u.id === Number(userId));
-  if (!user) throw new HttpError(400, 'Unknown staff member.');
+  if (!user) throw new HttpError(400, 'That person no longer has an account. Please reload the page and pick someone else.');
   return user.id;
 }
 
 async function resolveStage(db, stageId) {
   if (stageId === null || stageId === undefined || stageId === '') return null;
   const row = await db.prepare('SELECT id FROM stages WHERE id = ?').bind(Number(stageId)).first();
-  if (!row) throw new HttpError(400, 'Unknown stage.');
+  if (!row) throw new HttpError(400, 'That step no longer exists. Please reload the page and try again.');
   return row.id;
 }
 
@@ -1203,7 +1217,7 @@ async function addNote(request, db, user, id) {
   await fetchEnquiry(db, id);
   const body = await readJson(request);
   const message = str(body.message, 5000);
-  if (!message) throw new HttpError(400, 'Note cannot be empty.');
+  if (!message) throw new HttpError(400, 'Please type a note first.');
   await logActivity(db, id, user.id, 'note', message);
   return listActivity(db, id);
 }
@@ -1343,6 +1357,7 @@ function cleanFieldInput(body, existing = {}) {
     config: JSON.stringify(config),
     section: str(body.section ?? existing.section, 60) || 'Details',
     required: (body.required ?? existing.required) ? 1 : 0,
+    essential: (body.essential ?? existing.essential) ? 1 : 0,
     show_in_list: (body.show_in_list ?? existing.show_in_list) ? 1 : 0,
   };
 }
@@ -1356,10 +1371,10 @@ async function createField(request, db, user) {
   const max = await db.prepare('SELECT COALESCE(MAX(position), 0) AS p FROM fields').first();
   await db
     .prepare(
-      `INSERT INTO fields (key, label, type, options, config, section, required, show_in_list, position)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO fields (key, label, type, options, config, section, required, essential, show_in_list, position)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .bind(key, f.label, f.type, f.options, f.config, f.section, f.required, f.show_in_list, max.p + 1)
+    .bind(key, f.label, f.type, f.options, f.config, f.section, f.required, f.essential, f.show_in_list, max.p + 1)
     .run();
   await audit(db, user, 'Field added', `“${f.label}” (${f.type})`);
   return json({ fields: await loadFields(db, true) }, 201);
@@ -1373,10 +1388,10 @@ async function updateField(request, db, user, id) {
   const archived = 'archived' in body ? (body.archived ? 1 : 0) : row.archived;
   await db
     .prepare(
-      `UPDATE fields SET label = ?, type = ?, options = ?, config = ?, section = ?, required = ?, show_in_list = ?, archived = ?
+      `UPDATE fields SET label = ?, type = ?, options = ?, config = ?, section = ?, required = ?, essential = ?, show_in_list = ?, archived = ?
        WHERE id = ?`
     )
-    .bind(f.label, f.type, f.options, f.config, f.section, f.required, f.show_in_list, archived, id)
+    .bind(f.label, f.type, f.options, f.config, f.section, f.required, f.essential, f.show_in_list, archived, id)
     .run();
   const what = archived !== row.archived ? (archived ? 'Field removed' : 'Field restored') : 'Field changed';
   await audit(db, user, what, row.label === f.label ? `“${f.label}”` : `“${row.label}” renamed to “${f.label}”`);
