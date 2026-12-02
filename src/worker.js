@@ -30,10 +30,17 @@ export default {
     try {
       await ensureSchema(env.DB);
       await restorePlaintext(env);
-      return await route(request, env, url);
+      const res = await route(request, env, url);
+      // Any successful change bumps the data version, so open tabs know to fetch the latest.
+      if (request.method !== 'GET' && request.method !== 'HEAD' && res.ok) await bumpDataVersion(env.DB);
+      return res;
     } catch (err) {
       if (err instanceof HttpError) return json({ error: err.message }, err.status);
       console.error(err);
+      if (/exceeded D1's free tier daily/i.test(String(err?.message))) {
+        return json({ error: 'The database has reached Cloudflare\'s free daily limit. It resets at midnight UTC ' +
+          '(10:30am in Adelaide during daylight saving, 9:30am otherwise). Upgrading to the Workers Paid plan removes the limit.' }, 503);
+      }
       return json({ error: 'Something went wrong on the server.' }, 500);
     }
   },
@@ -99,6 +106,12 @@ async function importLegacyKey(text) {
 async function restorePlaintext(env) {
   if (plaintextRestored) return;
   const db = env.DB;
+  // Once done, a flag in settings stops every new Worker instance re-scanning every row.
+  const done = await db.prepare("SELECT value FROM settings WHERE key = 'plaintext_restored'").first();
+  if (done) {
+    plaintextRestored = true;
+    return;
+  }
   const jobs = [
     { table: 'enquiries', column: 'data', purpose: 'enquiries.data' },
     { table: 'activity', column: 'message', purpose: 'activity.message' },
@@ -147,11 +160,29 @@ async function restorePlaintext(env) {
       await db.batch(statements);
     }
     if (!left) {
+      await db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('plaintext_restored', '1')").run();
       plaintextRestored = true;
       return;
     }
   }
   throw new HttpError(503, 'Still unlocking enquiry details. Please refresh in a moment.');
+}
+
+// ---------------------------------------------------------------------------
+// Data version: a counter in settings that goes up with every change. Open tabs poll it
+// (one row read) and only download the full enquiry list when it has changed. This keeps
+// the app well inside D1's free daily read limit.
+
+async function bumpDataVersion(db) {
+  await db.prepare(
+    "INSERT INTO settings (key, value) VALUES ('data_version', '1') " +
+    "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1"
+  ).run();
+}
+
+async function getDataVersion(db) {
+  const row = await db.prepare("SELECT value FROM settings WHERE key = 'data_version'").first();
+  return row ? String(row.value) : '0';
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +220,7 @@ async function route(request, env, url) {
     if (parts[1] === 'password' && method === 'PUT') return changeOwnPassword(request, db, user);
   }
 
+  if (parts[0] === 'version' && method === 'GET') return json({ version: await getDataVersion(db) });
   if (parts[0] === 'config' && method === 'GET') return json(await loadConfig(db, user));
 
   if (parts[0] === 'enquiries') {
