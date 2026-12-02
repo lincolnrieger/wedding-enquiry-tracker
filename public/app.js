@@ -149,7 +149,9 @@ async function boot() {
 }
 
 async function loadAll() {
+  const { version } = await api('version');
   const [config, list] = await Promise.all([api('config'), api('enquiries')]);
+  dataVersion = version;
   state.config = config;
   state.enquiries = list.enquiries;
   document.title = config.appName;
@@ -309,6 +311,7 @@ function renderApp() {
 
 const SYNC_INTERVAL_MS = 15000;
 let lastSync = null;
+let dataVersion = null; // last data version fully downloaded; null forces a full fetch
 let syncing = false;
 let syncAgain = false;
 let needsRender = false;
@@ -345,8 +348,15 @@ async function syncFromServer({ explicit = false } = {}) {
   syncing = true;
   updateSyncStatus();
   try {
+    // Cheap check first: only download everything when something has changed since last time.
+    const { version } = await api('version');
+    if (version === dataVersion && !explicit && !needsRender) {
+      lastSync = new Date();
+      return;
+    }
     const [config, list] = await Promise.all([api('config'), api('enquiries')]);
     if (pendingSaves) { syncAgain = true; return; }
+    dataVersion = version;
     const configChanged = JSON.stringify(config) !== JSON.stringify(state.config);
     if (configChanged) {
       state.config = config;
